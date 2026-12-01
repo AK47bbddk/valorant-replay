@@ -30,7 +30,7 @@
 
 | ID | 状態 | タイトル | 指示書 | 主な対象ファイル | 完了条件 / 確認方法 |
 |---|---|---|---|---|---|
-| `pr-preview-artifacts` | `TODO` | PR レビュー用のサンプル出力（HTML/ミニマップ画像要約）自動生成スクリプト | 未作成（着手時に作成） | `tools/pr_preview.py`, `tests/test_pr_preview.py` | コード diff を読まなくても変更の見た目を PR 上で確認できるサマリーを生成できる |
+| `pr-preview-artifacts` | `TODO` | PR レビュー用のサンプル出力（HTML/ミニマップ画像要約）自動生成スクリプト | [pr-preview-artifacts.md](tasks/pr-preview-artifacts.md) | `tools/pr_preview.py`, `tests/test_pr_preview.py` | コード diff を読まなくても変更の見た目を PR 上で確認できるサマリーを生成できる |
 
 ---
 
