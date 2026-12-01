@@ -39,7 +39,7 @@ class Params:
     fast_dwell: float = 4.0       # 中立での滞留（秒）
     fast_t: float = 15.0          # 一団が防衛の陣地へ入る期限
     rush_depth: float = 0.9       # 「深く入った」：道のりの進み具合 D_atk / (D_atk + D_def)
-    wait_depth: float = 0.5       # 詰め待ちは、wait_t までにこの深さへ入った攻撃がいないこと
+    wait_depth: float = 0.4       # 詰め待ちは、wait_t までにこの深さへ入った攻撃がいないこと
     composite: bool = False       # 複合（2 レーンに 2 人ずつ）を出す。既定は出さない（検証の節を参照）
     area_t0: float = 0.0          # デフォルトのエリア：この時間の在室（攻撃スポーンからの直線距離で重みづけ）
     area_t1: float = 10.0
@@ -47,7 +47,7 @@ class Params:
     occ_weight: bool = True       # 在室を攻撃スポーンからの直線距離で重みづける
     kb_zones: bool = False        # kb の areas でコールアウトのレーンを付け替える（Ascent の Mid Market → B）
     window_t: float = 20.0        # デフォルト・複合を数える時間
-    persist: int = 2              # 「中立に入った」は連続 persist 点で成り立つこと（誤検出の 1 点を除く）
+    persist: int = 3              # 「中立に入った」は連続 persist 点で成り立つこと（誤検出の 1 点を除く）
     def_t: float = 7.0            # 防衛の配置を見る時刻（v1 の defense_counts7 と同じ）
     push_d: float = 0.06          # 防衛バリアの外へ push_d 以上：プッシュ
     take_d: float = 0.0           # 外へ出ている：テイク
