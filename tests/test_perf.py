@@ -53,6 +53,7 @@ def test_cpu_breakdown_by_thread_and_child_process():
     """CPU を使ったのがどのスレッド（素材・取得…）・どの子プロセス（ffmpeg…）かを集計する。"""
     import subprocess
     import sys
+    import threading
     import time
     from concurrent.futures import ThreadPoolExecutor
 
@@ -60,18 +61,41 @@ def test_cpu_breakdown_by_thread_and_child_process():
     pytest.importorskip("psutil")
     from vreplay import perf
 
-    def busy(sec):
-        t = time.time()
-        while time.time() - t < sec:
+    material = "ラウンド素材（装備表・名前・キルフィード・GIF）"
+    deadline_sec = 30.0          # 負荷が高くても待てるよう長めに取る
+    poll_sec = 0.2
+    stop_event = threading.Event()
+
+    def busy():
+        while not stop_event.is_set():
             sum(range(5000))
+
+    def attributed(use):
+        return use.get(material, 0) >= 0.5 and any(k.startswith("スキャンの作業") for k in use)
+
+    use: dict = {}
+    child = None
     perf.start(interval=0.2)
     try:
-        child = subprocess.Popen([sys.executable, "-c", "import time\nt=time.time()\nwhile time.time()-t<1.5: pass"])
+        # 子プロセスも素材スレッドも、集計が閾値に届くまで回し続ける（最大 deadline_sec + α）
+        child = subprocess.Popen([sys.executable, "-c",
+                                  f"import time\nt=time.time()\nwhile time.time()-t<{deadline_sec + 10}: pass"])
         with ThreadPoolExecutor(1, thread_name_prefix="素材") as ex:
-            ex.submit(busy, 1.6).result()
-        child.wait()
-        use = dict(perf.cpu_breakdown())
+            fut = ex.submit(busy)
+            try:
+                end = time.monotonic() + deadline_sec
+                while time.monotonic() < end:
+                    use = dict(perf.cpu_breakdown())
+                    if attributed(use):
+                        break
+                    time.sleep(poll_sec)
+            finally:
+                stop_event.set()
+                fut.result()
     finally:
+        if child is not None:
+            child.kill()
+            child.wait()
         perf.stop()
-    assert use.get("ラウンド素材（装備表・名前・キルフィード・GIF）", 0) >= 0.5, use
+    assert use.get(material, 0) >= 0.5, use
     assert any(k.startswith("スキャンの作業") for k in use)       # python の子プロセス
