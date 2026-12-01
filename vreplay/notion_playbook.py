@@ -279,6 +279,30 @@ def _meta_blocks(cfg: dict, key: dict, rows: list[dict], base: list[dict]) -> li
     return out
 
 
+SMOKE_MARKS = ("1:40", "1:30", "1:15", "1:00")
+
+
+def _smoke_blocks(rows: list[dict]) -> list[dict]:
+    """初動スモーク（各行の 'smokes'）を側ごとに数えた見出しと箇条書き。全行 0 件なら空リスト。"""
+    out = []
+    for side, label in ((ATTACK, "ATK"), (DEFENSE, "DEF")):
+        srows = [r for r in rows or [] if isinstance(r, dict) and r.get("side") == side]
+        sms = [s for r in srows for s in (r.get("smokes") or []) if isinstance(s, dict)]
+        if not sms:
+            continue
+        n_with = sum(1 for r in srows if any(isinstance(s, dict) for s in (r.get("smokes") or [])))
+        areas = Counter(str(s.get("area") or s.get("zone") or "不明") for s in sms)
+        marks = Counter(str(s.get("mark") or "不明") for s in sms)
+        mark_order = [m for m in SMOKE_MARKS if marks.get(m)] + sorted(m for m in marks if m not in SMOKE_MARKS)
+        out.append(_bullet(_rt(f"{label}　", bold=True),
+                           _rt(f"{len(srows)} ラウンド中 {n_with} ラウンドでスモーク　合計 {len(sms)} 個")))
+        out.append(_bullet(_rt(f"{label} エリア別：", bold=True),
+                           _rt("・".join(f"{a} {c}" for a, c in areas.most_common(8)))))
+        out.append(_bullet(_rt(f"{label} 時刻別：", bold=True),
+                           _rt("・".join(f"{m} {marks[m]}" for m in mark_order))))
+    return [_h(3, "初動スモーク傾向")] + out if out else []
+
+
 def export(nt: Notion, cfg: dict, key: dict, rows: list[dict], base: list[dict], parent: str, img_dir: Path,
            log=print, reps: dict | None = None) -> str:
     """1 冊ぶんを Notion に書く。同じ名前のページが親の下にあれば中身を作り直す。返り値はページ URL。"""
@@ -339,6 +363,12 @@ def export(nt: Notion, cfg: dict, key: dict, rows: list[dict], base: list[dict],
                                      img_dir / f"np_{label}_{g['slug']}.jpg", meta,
                                      plant=bool(im.get("plant")))
             _row(nt, ds, g, left, img, D._ex_rows(g["rows"]), reps, up)
+    try:
+        sm = _smoke_blocks(rows)
+        if sm:
+            nt.append(pid, [_h(2, "初動スモーク")] + sm)
+    except Exception as e:                      # スモークの節が書けなくても、冊子は最後まで書く
+        log(f"  Notion：初動スモークの節を書けませんでした（{e}）")
     # メモ
     memo = [_h(2, "メモ")]
     if key.get("llm"):

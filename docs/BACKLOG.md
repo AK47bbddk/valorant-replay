@@ -30,7 +30,7 @@
 
 | ID | 状態 | タイトル | 指示書 | 主な対象ファイル | 完了条件 / 確認方法 |
 |---|---|---|---|---|---|
-| `pr-preview-artifacts` | `TODO` | PR レビュー用のサンプル出力（HTML/ミニマップ画像要約）自動生成スクリプト | [pr-preview-artifacts.md](tasks/pr-preview-artifacts.md) | `tools/pr_preview.py`, `tests/test_pr_preview.py` | コード diff を読まなくても変更の見た目を PR 上で確認できるサマリーを生成できる |
+| `pr-preview-artifacts` | `DONE` | PR レビュー用のサンプル出力（HTML/ミニマップ画像要約）自動生成スクリプト | [pr-preview-artifacts.md](tasks/pr-preview-artifacts.md) | `tools/pr_preview.py`, `tests/test_pr_preview.py` | コード diff を読まなくても変更の見た目を PR 上で確認できるサマリーを生成できる。PR #17 マージ済み |
 
 ---
 
@@ -39,7 +39,7 @@
 | ID | 状態 | タイトル | 指示書 | 主な対象ファイル | 完了条件 / 確認方法 |
 |---|---|---|---|---|---|
 | `opening-smoke-refine` | `TODO` | スモーク検知結果を使った初動分類（Fake / Split / Default）の精度改善 | 未作成 | `vreplay/opening_playbook.py`, `tests/test_opening_playbook.py` | `smoke-detection` マージ後、`eval_all` で初動分類スコアが向上すること |
-| `playbook-v5-smoke-summary` | `TODO` | プレイブック（v5 / Notion）への初動スモーク傾向サマリー追加 | 未作成 | `vreplay/playbook_v5.py`, `vreplay/notion_playbook.py` | 既存テストが通り、スモークの有無で出力が壊れないこと |
+| `playbook-v5-smoke-summary` | `TODO` | プレイブック（v5 / Notion）への初動スモーク傾向サマリー追加 | [playbook-v5-smoke-summary.md](tasks/playbook-v5-smoke-summary.md) | `vreplay/playbook_v5.py`, `vreplay/notion_playbook.py` | 既存テストが通り、スモークの有無で出力が壊れないこと |
 
 ---
 
