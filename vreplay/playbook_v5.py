@@ -1842,6 +1842,83 @@ def _role_slide(ctx, comp, items) -> str:
     return _slide("真似る手順", "役割表", body, ctx["map"])
 
 
+# ============================================================== 初動スモーク
+SMOKE_MARKS = ("1:40", "1:30", "1:15", "1:00")
+SMOKE_UNKNOWN_AREA = "不明"
+
+
+def _smokes_of(item) -> dict[str, list[dict]]:
+    """item のラウンドの tactics.smokes を mark ごとの dict 要素だけにして返す（壊れた要素は捨てる）。"""
+    r = item.get("r") if isinstance(item, dict) else None
+    tactics = _round_dict_of(r).get("tactics") if isinstance(r, dict) else None
+    raw = tactics.get("smokes") if isinstance(tactics, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for mark in SMOKE_MARKS:
+        lst = raw.get(mark)
+        if isinstance(lst, list):
+            out[mark] = [s for s in lst if isinstance(s, dict)]
+    return out
+
+
+def _smoke_area(s: dict) -> str:
+    return str(s.get("area") or s.get("zone") or SMOKE_UNKNOWN_AREA)
+
+
+def smoke_summary(items: list[dict]) -> dict:
+    """初動スモーク（tactics.smokes の 1:40〜1:00）の件数を側・エリア・mark ごとに数える。
+
+    tactics・smokes が無いラウンドや壊れた要素は 0 件として扱い、例外は投げない。
+    """
+    by_side: dict[str, dict[str, int]] = {}
+    by_area: Counter = Counter()
+    by_mark = {mark: 0 for mark in SMOKE_MARKS}
+    rounds = rounds_with = total = 0
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        r = it.get("r") if isinstance(it.get("r"), dict) else {}
+        sm = _smokes_of(it)
+        n = sum(len(v) for v in sm.values())
+        side = str(r.get("side") or SMOKE_UNKNOWN_AREA)
+        prev = by_side.get(side, {"rounds": 0, "rounds_with_smoke": 0, "total": 0})
+        by_side[side] = {"rounds": prev["rounds"] + 1,
+                         "rounds_with_smoke": prev["rounds_with_smoke"] + (1 if n else 0),
+                         "total": prev["total"] + n}
+        rounds += 1
+        rounds_with += 1 if n else 0
+        total += n
+        for mark, lst in sm.items():
+            by_mark[mark] += len(lst)
+            by_area.update(_smoke_area(s) for s in lst)
+    return {"rounds": rounds, "rounds_with_smoke": rounds_with, "total": total,
+            "by_side": by_side, "by_area": dict(by_area), "by_mark": by_mark}
+
+
+def _smoke_slide(ctx, summary: dict) -> str:
+    """初動スモークの傾向（側ごとの表・エリア別・mark 別）。検知 0 件でもスライドは出す。"""
+    rows = []
+    for side in (DEFENSE, ATTACK):
+        s = (summary.get("by_side") or {}).get(side) or {"rounds": 0, "rounds_with_smoke": 0, "total": 0}
+        label = "守り" if side == DEFENSE else "攻め"
+        rows.append(f"<tr><td>{label}</td><td>{s['rounds']}</td><td>{s['rounds_with_smoke']}</td>"
+                    f"<td>{s['total']}</td></tr>")
+    table = ('<table><thead><tr><th>側</th><th>ラウンド数</th><th>スモーク有りラウンド数</th><th>総数</th>'
+             f'</tr></thead><tbody>{"".join(rows)}</tbody></table>')
+    if not summary.get("total"):
+        body = table + _s("初動スモークの検知はありませんでした")
+        return _slide("真似る手順 / スモーク", "初動スモークの傾向", body, ctx["map"])
+    areas = sorted((summary.get("by_area") or {}).items(), key=lambda kv: (-kv[1], kv[0]))
+    marks = summary.get("by_mark") or {}
+    body = (table
+            + _s(f"{summary['rounds']} ラウンド中 {summary['rounds_with_smoke']} ラウンドで、"
+                 f"合計 {summary['total']} 個の初動スモークを検知しました")
+            + _s("エリア別：" + "・".join(f"{a} {n}" for a, n in areas[:8]))
+            + _s("時刻別：" + "・".join(f"{m} {marks.get(m, 0)}" for m in SMOKE_MARKS)))
+    return _slide("真似る手順 / スモーク", "初動スモークの傾向", body, ctx["map"])
+
+
 SIDE_SECTION_TITLES = {
     ATTACK: {
         "early": "開幕の型",
@@ -2081,6 +2158,8 @@ def build_page(ctx, comp: str, rounds: list[dict], items: list[dict], stat: dict
         placement_meta.append(meta_pl)
     slides.append(_pattern_slide(ctx, def_pats, atk_pats))
     slides.append(_role_slide(ctx, comp, items))
+    smokes = smoke_summary(items)
+    slides.append(_smoke_slide(ctx, smokes))
 
     # サイド別（攻撃・防衛）× 序盤・中盤・終盤の3部構成（上位3型まで）
     # 両サイドの主代表を先に確定し、そのあとで未使用ラウンドから展開の分岐の見本を選ぶ
@@ -2187,6 +2266,7 @@ def build_page(ctx, comp: str, rounds: list[dict], items: list[dict], stat: dict
         "side_blocks": side_blocks_meta,
         "phase_sections": phase_sections_meta,
         "sample_comp_keys": sorted(k for k in sample_keys if k),
+        "smoke_summary": smokes,
     }
     return _bump_html(page), manifest
 
