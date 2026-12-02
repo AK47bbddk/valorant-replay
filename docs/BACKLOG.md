@@ -42,6 +42,7 @@
 | `playbook-v5-smoke-summary` | `DONE` | プレイブック（v5 / Notion）への初動スモーク傾向サマリー追加 | [playbook-v5-smoke-summary.md](tasks/playbook-v5-smoke-summary.md) | `vreplay/playbook_v5.py`, `vreplay/notion_playbook.py` | 既存テストが通り、スモークの有無で出力が壊れないこと。PR #18 マージ済み |
 | `openings-structure-r2` | `DONE` | 初動分類の判定構造改善（Haven 遅ラッシュの同期性判定・Ascent Mid/B の動的帰属） | [openings-structure-r2.md](tasks/openings-structure-r2.md) | `vreplay/openings.py`, `tests/test_openings.py` | PR #21 で完了（121/156 = 77.6%、default 115件）。`openings_eval` と `pytest` で確認 |
 | `openings-formation-r3` | `DONE` | 攻撃の序盤配置（人数配分 5-0 等）の算出と 5-0 ラッシュ経路の追加 | [openings-formation-r3.md](tasks/openings-formation-r3.md) | `vreplay/openings.py`, `tests/test_openings.py` | PR #22 で完了（127/156 = 81.4%、default 111/131 で main と同数）。`openings_eval` と `pytest` で確認 |
+| `tracking-coverage-r1` | `DONE` | 追跡カバー率の改善（同定の救済・スポーン側の所属固定・開始側の後方補完） | [tracking-coverage-r1.md](tasks/tracking-coverage-r1.md) | `vreplay/track.py`, `tools/track_coverage.py`, `tests/test_track_coverage_r1.py` | PR #23 で完了（25ラウンド限定測定で補完後 85.8%→92.6%、開始側の空白は解消。最終目標 95%／99.5% へは検知器側の後続課題が残る） |
 
 ---
 

@@ -1551,7 +1551,10 @@ def _track_params(cfg: dict) -> dict:
         return None if v is None else float(v)
     return {"death_grace": num("death_grace", 1.0), "lone_gap": num("lone_gap", None),
             "lone_score": num("lone_score", None), "lone_hold": num("lone_hold", None),
-            "lone_span": num("lone_span", None), "early_enemy_sec": num("early_enemy_sec", None)}
+            "lone_span": num("lone_span", None), "early_enemy_sec": num("early_enemy_sec", None),
+            "rescue_missing": bool(tk.get("rescue_missing", False)),
+            "anchor_teams": bool(tk.get("anchor_teams", False)),
+            "backfill_start": bool(tk.get("backfill_start", False))}
 
 
 def _spawns_of(placed: list[dict] | None) -> dict[str, tuple[float, float]]:
@@ -1932,7 +1935,9 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
                        icon_frac=icon_frac, rules=rules, walls=walls,
                        lone_gap=tk["lone_gap"], lone_score=tk["lone_score"], lone_hold=tk["lone_hold"],
                        lone_span=tk["lone_span"], early_enemy_sec=tk["early_enemy_sec"],
-                       spawns=spawns, attack_team=atk_team)
+                       spawns=spawns, attack_team=atk_team,
+                       rescue_missing=tk["rescue_missing"], anchor_teams=tk["anchor_teams"],
+                       backfill_start=tk["backfill_start"])
         out: dict = {}
         for (team, agent), pts in trk.items():
             lst = []

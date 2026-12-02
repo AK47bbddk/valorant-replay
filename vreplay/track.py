@@ -539,6 +539,77 @@ def _dets_by_key(frames: list, icon_frac: float | None, aspect: float) -> dict:
     return by
 
 
+def _anchor_teams(by: dict, start: float, spawns: dict, attack_team: int, aspect: float,
+                  swapped: dict | None = None) -> None:
+    """両チームに同名エージェントがいるペアについて、開幕 5 秒の検出重心が両方とも逆側スポーンに
+    著しく近い（交差パターン）ときだけ、2 キーの検出リストを入れ替える。
+    誤判定を防ぐため、入れ替え候補が 3 ペア以上の場合はどのペアも入れ替えない。"""
+    def reversed_side(c: tuple[float, float], team: int) -> bool:
+        is_atk = team == attack_team
+        own_sp = spawns["attack"] if is_atk else spawns["defense"]
+        en_sp = spawns["defense"] if is_atk else spawns["attack"]
+        return _dist(c, en_sp, aspect) < _dist(c, own_sp, aspect) * 0.55
+
+    candidates = []
+    for ag in sorted({a for _, a in by}):
+        k1, k2 = (1, ag), (2, ag)
+        if k1 not in by or k2 not in by:
+            continue
+        e1 = [d for d in by[k1] if start <= d[0] <= start + 5.0]
+        e2 = [d for d in by[k2] if start <= d[0] <= start + 5.0]
+        if not e1 or not e2:
+            continue
+        c1 = (sum(d[1] for d in e1) / len(e1), sum(d[2] for d in e1) / len(e1))
+        c2 = (sum(d[1] for d in e2) / len(e2), sum(d[2] for d in e2) / len(e2))
+        if reversed_side(c1, 1) and reversed_side(c2, 2):
+            candidates.append((k1, k2))
+
+    if len(candidates) >= 3:
+        return
+    for k1, k2 in candidates:
+        by[k1], by[k2] = by[k2], by[k1]
+        if swapped is not None:
+            swapped[k1] = 2
+            swapped[k2] = 1
+
+
+def _backfill_start(pts: list, times: list[float], start: float, own_sp: tuple[float, float],
+                    reach, aspect: float, walls) -> list:
+    """最初の実点より前の格子時刻（0 <= t - start < t_first）をスポーン位置から補完する。
+    既存の hold 点と重なる区間は後方補完側で置き換える。"""
+    if not pts:
+        return pts
+    first = next((p for p in pts if p[4] != "interp"), pts[0])
+    t1 = first[0]
+    dt = t1 - start
+    if dt <= 1e-6:
+        return pts
+    fill_ts = [t for t in times if start - 1e-6 <= t < t1 - 1e-6]
+    if not fill_ts:
+        return pts
+    conf = round(first[3] * 0.75, 2)
+    if _dist(own_sp, first[1:3], aspect) > reach(dt):
+        pl = None
+    elif walls is not None:
+        pl = _floor_path(walls, (start, own_sp[0], own_sp[1]), first, reach, aspect)
+    else:
+        pl = [own_sp, (first[1], first[2])]
+    prefix = []
+    for t in fill_ts:
+        if pl is None:
+            x, y = own_sp
+        else:
+            w = (t - start) / dt
+            if walls is not None:
+                x, y = _point_on(pl, w, aspect)
+            else:
+                x = own_sp[0] + (first[1] - own_sp[0]) * w
+                y = own_sp[1] + (first[2] - own_sp[1]) * w
+        prefix.append((t, x, y, conf, "interp"))
+    rest = [p for p in pts if p[0] >= t1 - 1e-6]
+    return prefix + rest
+
+
 def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scale: float,
           every: float | None = BUILD_EVERY,
           aspect: float = 1.0, deaths: dict | None = None, fixed: dict | None = None, skip=None,
@@ -546,7 +617,10 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
           rules: dict | None = None, walls=None, lone_gap: float | None = None,
           lone_score: float | None = None, lone_hold: float | None = None,
           lone_span: float | None = None, early_enemy_sec: float | None = None,
-          spawns: dict | None = None, attack_team: int | None = None) -> dict:
+          spawns: dict | None = None, attack_team: int | None = None,
+          rescue_missing: bool = False, anchor_teams: bool = False,
+          backfill_start: bool = False, rescued: dict | None = None,
+          swapped: dict | None = None) -> dict:
     """1 ラウンドぶんの照合結果 [(時刻, agents.match の結果)] から、エージェントごとの軌跡。
     返り値 {(team, agent): [(開始からの秒, x, y, conf, src)]}。src は det / interp / tp（採用した跳躍の着地）。
     deaths: {(team, agent): 死んだ時刻} があれば、その時刻以降の検出は鎖に入れず、格子もそこで切る。
@@ -564,51 +638,79 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
       孤立の判定（drop_lone_weak の 1 点・クラスタの連結、lone_points）には実効値 effective_lone_gap(lone_gap, every)
       = max(lone_gap, every + 1.0) を使う（格子が粗いときに通常の格子の間隔を孤立とみないためのガード）。
       lone_span（クラスタの時間幅の上限）はそのまま。
-    every: 格子の間隔（秒）。None なら BUILD_EVERY。"""
+    every: 格子の間隔（秒）。None なら BUILD_EVERY。
+    rescue_missing: True のとき、主ループで軌跡が得られなかったキーを緩和条件（1: drop_lone_weak なし、2: min_score=0.45）で組み直す。
+      rescued に dict を渡すと救済したキーを {(team, agent): 段数} で記録する。
+    anchor_teams: True かつ spawns・attack_team があるとき、両チーム同名エージェントの開幕 5 秒重心が両方逆側なら検出を入れ替える。
+      swapped に dict を渡すと入れ替えたキーを {(team, agent): 相手チーム} で記録する。
+    backfill_start: True かつ spawns・attack_team があるとき、最初の点より前の格子時刻をスポーン位置から補完する。"""
     every = BUILD_EVERY if every is None else float(every)
     gap = effective_lone_gap(lone_gap, every)
     table = JUMP if rules is None else rules
     by = _dets_by_key(frames, icon_frac, aspect)
+    has_spawns = bool(spawns and attack_team in (1, 2) and "attack" in spawns and "defense" in spawns)
+    if anchor_teams and has_spawns:
+        _anchor_teams(by, start, spawns, attack_team, aspect, swapped)
     times = []
     e = 0.0
     while start + e <= end + 1e-6:
         times.append(start + e)
         e += every
     out = {}
-    for key, dets in by.items():
-        cut = (deaths or {}).get(key)
-        if cut is not None:
-            dets = [d for d in dets if d[0] < cut]
-        if (early_enemy_sec is not None and spawns and attack_team in (1, 2)
-                and "attack" in spawns and "defense" in spawns):
-            is_atk = key[0] == attack_team
-            own_sp = spawns["attack"] if is_atk else spawns["defense"]
-            en_sp = spawns["defense"] if is_atk else spawns["attack"]
-            dets = drop_early_enemy(dets, start, early_enemy_sec, own_sp, en_sp,
-                                    aspect=aspect, ults=(ults or {}).get(key))
-        if gap is not None and lone_score is not None:
-            dets = drop_lone_weak(dets, gap, lone_score, max_span=lone_span)
-        rivals = [d[:3] for d in by.get((3 - key[0], key[1]), [])]
-        ch, jp = chain_and_jumps(dets, scale, agent=key[1], aspect=aspect, rules=table.get(key[1], {}),
-                                 ults=(ults or {}).get(key), rivals=rivals, walls=walls)
-        if not ch:
-            continue
+    missed = []
+
+    def finalize(key, ch, jp, cut, use_lone):
         ts = [t for t in times if cut is None or t <= cut]
 
         def reach(dt, _a=key[1]):
             return run_reach(dt, scale, _a)
-        lt = lone_points(ch, gap) if gap is not None and lone_hold is not None else None
+        lt = lone_points(ch, gap) if use_lone and gap is not None and lone_hold is not None else None
         pts = resample(ch, ts, reach=reach, aspect=aspect, tp_times=[j["t"] for j in jp], walls=walls,
-                       lone_times=lt, lone_hold=lone_hold)
+                       lone_times=lt, lone_hold=lone_hold if use_lone else None)
         sk = (lambda t, _k=key: skip(_k[0], _k[1], t)) if skip is not None else None
         pts, fx = drop_outliers(pts, reach, aspect=aspect, skip=sk, walls=walls)
+        if backfill_start and has_spawns and pts:
+            own_sp = spawns["attack"] if key[0] == attack_team else spawns["defense"]
+            pts = _backfill_start(pts, ts, start, own_sp, reach, aspect, walls)
+        if not pts:
+            return False
         if fx and fixed is not None:
             fixed[key] = [round(t - start, 1) for t in fx]
         if jp and jumps is not None:
             jumps[key] = [{"t": round(j["t"] - start, 1), "from": [round(v, 4) for v in j["from"]],
                            "to": [round(v, 4) for v in j["to"]], "kind": j["kind"]} for j in jp]
-        if pts:
-            out[key] = [(round(t - start, 1), round(x, 4), round(y, 4), c, s) for t, x, y, c, s in pts]
+        out[key] = [(round(t - start, 1), round(x, 4), round(y, 4), c, s) for t, x, y, c, s in pts]
+        return True
+
+    for key, dets in by.items():
+        cut = (deaths or {}).get(key)
+        if cut is not None:
+            dets = [d for d in dets if d[0] < cut]
+        if early_enemy_sec is not None and has_spawns:
+            is_atk = key[0] == attack_team
+            own_sp = spawns["attack"] if is_atk else spawns["defense"]
+            en_sp = spawns["defense"] if is_atk else spawns["attack"]
+            dets = drop_early_enemy(dets, start, early_enemy_sec, own_sp, en_sp,
+                                    aspect=aspect, ults=(ults or {}).get(key))
+        dets_base = dets
+        if gap is not None and lone_score is not None:
+            dets = drop_lone_weak(dets, gap, lone_score, max_span=lone_span)
+        rivals = [d[:3] for d in by.get((3 - key[0], key[1]), [])]
+        ch, jp = chain_and_jumps(dets, scale, agent=key[1], aspect=aspect, rules=table.get(key[1], {}),
+                                 ults=(ults or {}).get(key), rivals=rivals, walls=walls)
+        if not ch or not finalize(key, ch, jp, cut, True):
+            if rescue_missing and dets_base:
+                missed.append((key, dets_base, cut, rivals))
+
+    for key, dets_base, cut, rivals in missed:
+        for stage, min_sc in ((1, 0.58), (2, 0.45)):
+            ch, jp = chain_and_jumps(dets_base, scale, agent=key[1], aspect=aspect, min_score=min_sc,
+                                     rules=table.get(key[1], {}), ults=(ults or {}).get(key),
+                                     rivals=rivals, walls=walls)
+            if ch and finalize(key, ch, jp, cut, False):
+                if rescued is not None:
+                    rescued[key] = stage
+                break
     return out
 
 

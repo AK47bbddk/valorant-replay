@@ -114,6 +114,9 @@ tactics:
     lone_hold: 1.5           # 孤立した点の保持はこの秒数まで。前後の点との補間（滑り）の端にしない
     lone_span: 8.0           # 孤立した短いクラスタ（この秒数以下で lone_score 以上の点が 0 件）も軌跡に使わない
     early_enemy_sec: 15.0    # 開幕この秒数以内にウルト記録無しで自陣より敵側スポーンに著しく近い弱い検出は落とす
+    rescue_missing: true     # 主ループで軌跡が得られなかった選手を緩和条件で救済する
+    anchor_teams: true       # 両チーム同名エージェントが開幕 5 秒で逆側スポーン重心なら所属を入れ替える
+    backfill_start: true     # 最初の実点より前の格子時刻（0..t_first）を自陣スポーンから補完する
   # エージェントの照合の厳しさ。数字は tools/agents_eval.py で実データを数えてから直す
   agent_match:
     thr: 0.62                # 2026-11-14 recall4：face_inner 0.38・self_norm で点が全体に上がるぶん 0.58→0.62
