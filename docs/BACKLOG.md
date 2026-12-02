@@ -43,6 +43,7 @@
 | `openings-structure-r2` | `DONE` | 初動分類の判定構造改善（Haven 遅ラッシュの同期性判定・Ascent Mid/B の動的帰属） | [openings-structure-r2.md](tasks/openings-structure-r2.md) | `vreplay/openings.py`, `tests/test_openings.py` | PR #21 で完了（121/156 = 77.6%、default 115件）。`openings_eval` と `pytest` で確認 |
 | `openings-formation-r3` | `DONE` | 攻撃の序盤配置（人数配分 5-0 等）の算出と 5-0 ラッシュ経路の追加 | [openings-formation-r3.md](tasks/openings-formation-r3.md) | `vreplay/openings.py`, `tests/test_openings.py` | PR #22 で完了（127/156 = 81.4%、default 111/131 で main と同数）。`openings_eval` と `pytest` で確認 |
 | `tracking-coverage-r1` | `DONE` | 追跡カバー率の改善（同定の救済・スポーン側の所属固定・開始側の後方補完） | [tracking-coverage-r1.md](tasks/tracking-coverage-r1.md) | `vreplay/track.py`, `tools/track_coverage.py`, `tests/test_track_coverage_r1.py` | PR #23 で完了（25ラウンド限定測定で補完後 85.8%→92.6%、開始側の空白は解消。最終目標 95%／99.5% へは検知器側の後続課題が残る） |
+| `tracking-coverage-r3` | `DONE` | 測定側の前段照合を本番相当（2周目 priors_for 照合）に揃える | [tracking-coverage-r3.md](tasks/tracking-coverage-r3.md) | `tools/build_detections.py`, `tests/test_track_coverage_r3.py` | 前提確認で分岐 B（既存データに画像・第2候補・未割当点なし）と確定。再ラベル付けはせず、将来の本番相当生成ツール `tools/build_detections.py`（`second_score`・`unassigned` 拡張含む）とテストを実装し、選択肢 A/B/C を相談票に記録（対象 78 passed / 全体 591 passed, 既知 5 failed） |
 
 ---
 
