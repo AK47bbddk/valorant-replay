@@ -225,3 +225,65 @@ def test_fast_rush_ignores_t0_def_barrier():
     assert r["attack"]["type"] == "default"
     assert r["attack"]["label"] == "Bデフォルト"
 
+
+def _dynamic_zone_fixture():
+    # Mid Link (x=35, y=35) は Mid コールアウトだが kb の B エリアに含まれる境界ゾーン
+    callouts = CALLOUTS + [
+        {"super": "Mid", "name": "Link", "x": 35 / W, "y": 35 / H},
+        {"super": "Mid", "name": "Top", "x": 50 / W, "y": 30 / H},
+    ]
+    tactics = {"callouts_placed": callouts}
+    kb_map = {"areas": [{"name": "B Market", "callouts": ["Mid Link"]}]}
+    return tactics, kb_map
+
+
+def test_dynamic_zones_follow_player_destination():
+    tactics, kb_map = _dynamic_zone_fixture()
+
+    # 2人が t=2..9 に Mid Link (35, 35) を通り、その後 t=10..15 に B Main (50, 45) へ進む
+    def link_to_b(t):
+        return (35, 35) if t <= 9 else (50, 45)
+
+    atk = {"B1": link_to_b, "B2": link_to_b, "M1": _stay(50, 30)}
+    atk.update(_spawn_in(2))
+    # dynamic_zones=False だと t=2..9 が Mid 扱いになり ミッドデフォルト
+    off = OP.classify_round(_round(atk), tactics, _bm(), OP.Params(dynamic_zones=False), kb_map=kb_map)
+    assert off["attack"]["label"] == "ミッドデフォルト"
+    # dynamic_zones=True だと遷移先 B に帰属し Bデフォルト
+    on = OP.classify_round(_round(atk), tactics, _bm(), OP.Params(), kb_map=kb_map)
+    assert on["attack"]["label"] == "Bデフォルト"
+
+
+def test_dynamic_zones_team_fallback_and_ambiguous_hold_exclusion():
+    tactics, kb_map = _dynamic_zone_fixture()
+    # A に 2人、Mid Top に 1人、Mid Link に留まる 1人 → Mid Link の滞留が Mid を水増ししないため A が勝つ
+    atk = {"A1": _stay(50, 15), "A2": _stay(50, 15), "M1": _stay(50, 30), "L1": _stay(35, 35)}
+    atk.update(_spawn_in(1))
+    res = OP.classify_round(_round(atk), tactics, _bm(), OP.Params(), kb_map=kb_map)
+    assert res["attack"]["label"] == "Aデフォルト"
+
+    # 確定 B > 確定 Mid なら、Mid Link に留まるプレイヤーも B に帰属する
+    atk_b = {"B1": _stay(55, 45), "L1": _stay(35, 35), "L2": _stay(35, 35), "A1": _stay(50, 15)}
+    atk_b.update(_spawn_in(1))
+    res_b = OP.classify_round(_round(atk_b), tactics, _bm(), OP.Params(), kb_map=kb_map)
+    assert res_b["attack"]["label"] == "Bデフォルト"
+
+
+def test_dynamic_zones_with_empty_kb_zone_map_matches_static():
+    tactics, _ = _dynamic_zone_fixture()
+    empty_kb = {"areas": [{"name": "B Main", "callouts": ["B Main"]}]}
+    assert OP.kb_zone_map(empty_kb) == {}
+
+    def link_to_b(t):
+        return (35, 35) if t <= 9 else (50, 45)
+
+    atk = {"B1": link_to_b, "B2": link_to_b, "M1": _stay(50, 30)}
+    atk.update(_spawn_in(2))
+    rnd = _round(atk)
+    bm = _bm()
+    on = OP.classify_round(rnd, tactics, bm, OP.Params(dynamic_zones=True), kb_map=empty_kb)
+    off = OP.classify_round(rnd, tactics, bm, OP.Params(dynamic_zones=False), kb_map=empty_kb)
+    assert on == off
+
+
+
