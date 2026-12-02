@@ -41,6 +41,7 @@
 | `opening-smoke-refine` | `DONE` | スモーク検知結果を使った初動分類（Fake / Split / Default）の精度改善 | [opening-smoke-refine.md](tasks/opening-smoke-refine.md) | `vreplay/opening_playbook.py`, `tests/test_opening_playbook.py` | `smoke-detection` マージ後、`eval_all` で初動分類スコアが向上すること（対象を openings.py へ付け替えて PR #20 で完了） |
 | `playbook-v5-smoke-summary` | `DONE` | プレイブック（v5 / Notion）への初動スモーク傾向サマリー追加 | [playbook-v5-smoke-summary.md](tasks/playbook-v5-smoke-summary.md) | `vreplay/playbook_v5.py`, `vreplay/notion_playbook.py` | 既存テストが通り、スモークの有無で出力が壊れないこと。PR #18 マージ済み |
 | `openings-structure-r2` | `DONE` | 初動分類の判定構造改善（Haven 遅ラッシュの同期性判定・Ascent Mid/B の動的帰属） | [openings-structure-r2.md](tasks/openings-structure-r2.md) | `vreplay/openings.py`, `tests/test_openings.py` | PR #21 で完了（121/156 = 77.6%、default 115件）。`openings_eval` と `pytest` で確認 |
+| `openings-formation-r3` | `IN_PROGRESS` | 攻撃の序盤配置（人数配分 5-0 等）の算出と 5-0 ラッシュ経路の追加 | [openings-formation-r3.md](tasks/openings-formation-r3.md) | `vreplay/openings.py`, `tests/test_openings.py` | 攻撃一致率が訂正後ラベルの main 基準（117/156 = 75.0%）を上回り、default の正解を減らさないこと（訂正後ラベルでは main の default 111/131 と同数が基準）。`openings_eval` と `pytest` で確認 |
 
 ---
 

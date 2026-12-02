@@ -286,4 +286,202 @@ def test_dynamic_zones_with_empty_kb_zone_map_matches_static():
     assert on == off
 
 
+def test_opening_formation_timing_and_counts():
+    # 4人が t=1..3 に A へ出て、最後の1人が t=0..4 までスポーン核心 (10,30) に留まり t=4..8 で B へ出る
+    atk = {f"A{i}": _walk(15, 10, 50, 1, 3) for i in range(4)}
+    atk["B1"] = lambda t: (10, 30) if t <= 4 else (10 + 40 * min(1.0, (t - 4) / 4.0), 45)
+    r41 = OP.classify_round(_round(atk), TACTICS, _bm())
+    f41 = r41["formation"]
+    assert f41["counts"] == {"A": 4, "B": 1}
+    assert f41["pattern"] == "4-1"
+    assert f41["main_lane"] == "A"
+    assert f41["is_single_lane"] is False
+    assert f41["t"] is not None and f41["t"] >= 5.0
+
+    # 全員が B へ出る → 5-0 配置
+    atk50 = {f"B{i}": _walk(45, 10, 50, 1, 4) for i in range(5)}
+    r50 = OP.classify_round(_round(atk50), TACTICS, _bm())
+    f50 = r50["formation"]
+    assert f50["counts"] == {"B": 5}
+    assert f50["pattern"] == "5-0"
+    assert f50["main_lane"] == "B"
+    assert f50["is_single_lane"] is True
+
+
+def test_5_0_late_site_entry_is_rush_even_without_site_core():
+    # 全員 B へ出たあと（5-0）、2人が rush_t=12 より遅く、かつ SITE_CORE 手前の深進入 (x=96, y=45) まで到達
+    atk = {f"B{i}": _walk(45, 10, 50, 1, 4) for i in range(3)}
+    atk.update({f"E{i}": _walk(45, 10, 96, 1, 16) for i in range(2)})
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["formation"]["pattern"] == "5-0"
+    assert r["attack"]["type"] == "rush"
+    assert r["attack"]["label"] == "Bラッシュ"
+
+
+def test_4_1_late_site_entry_is_not_auto_rush():
+    # 4人が B で遅くサイト進入（t=16..18 > rush_t=12）、1人が A にいる 4-1 配置 → 自動でラッシュにはならない
+    atk = {f"B{i}": _walk(45, 10, 104, 1, 18) for i in range(4)}
+    atk["A1"] = _walk(15, 10, 50, 1, 4)
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["formation"]["pattern"] == "4-1"
+    assert r["formation"]["is_single_lane"] is False
+    assert r["attack"]["type"] == "default"
+    assert r["attack"]["label"] == "Bデフォルト"
+
+
+def test_5_0_without_site_entry_falls_back_to_default():
+    # 5-0 配置だがサイト進入が無い場合は従来のデフォルトに落ちる
+    atk = {f"A{i}": _walk(15, 10, 50, 1, 6) for i in range(5)}
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["formation"]["pattern"] == "5-0"
+    assert r["formation"]["is_single_lane"] is True
+    assert r["attack"]["type"] == "default"
+    assert r["attack"]["label"] == "Aデフォルト"
+
+
+def test_5_0_site_core_entry_is_rush():
+    # 5-0 配置のあと、2人が rush_t=12 より遅く SITE_CORE (104, 45) に到達 → ラッシュ
+    atk = {f"B{i}": _walk(45, 10, 50, 1, 4) for i in range(3)}
+    atk.update({f"E{i}": _walk(45, 10, 104, 1, 16) for i in range(2)})
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["formation"]["pattern"] == "5-0"
+    assert r["attack"]["type"] == "rush"
+    assert r["attack"]["label"] == "Bラッシュ"
+
+    # _formation_rush 単体で t_site のみ（t_deep=None）でもラッシュになること
+    players = [
+        OP.AttackPlayer(agent="p0", site="B", t_site=10.0),
+        OP.AttackPlayer(agent="p1", site="B", t_site=12.0),
+    ]
+    assert OP._formation_rush(players, {"is_single_lane": True, "t": 2.0}, OP.Params()) == "B"
+
+
+def test_5_0_below_rush_min_is_not_rush():
+    # 5-0 配置で 1人だけ（rush_min=2 未満）のサイト進入ではラッシュに倒れない
+    atk = {f"B{i}": _walk(45, 10, 50, 1, 4) for i in range(4)}
+    atk["E0"] = _walk(45, 10, 104, 1, 16)
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["formation"]["pattern"] == "5-0"
+    assert r["attack"]["type"] == "default"
+    assert r["attack"]["label"] == "Bデフォルト"
+
+
+def test_formation_rush_window_bounds():
+    prm = OP.Params(window_t=20.0, rush_min=2)
+    fm = {"is_single_lane": True, "t": 5.0}
+
+    # t_form + window_t ちょうど（25.0）は数える
+    p_exact = [
+        OP.AttackPlayer(agent="p0", site="B", t_site=5.0),
+        OP.AttackPlayer(agent="p1", site="B", t_site=25.0),
+    ]
+    assert OP._formation_rush(p_exact, fm, prm) == "B"
+
+    # t_form + window_t を超える（25.1）は数えない
+    p_after = [
+        OP.AttackPlayer(agent="p0", site="B", t_site=25.0),
+        OP.AttackPlayer(agent="p1", site="B", t_site=25.1),
+    ]
+    assert OP._formation_rush(p_after, fm, prm) is None
+
+    # t_form より前（4.9）は数えない
+    p_before = [
+        OP.AttackPlayer(agent="p0", site="B", t_site=4.9),
+        OP.AttackPlayer(agent="p1", site="B", t_site=25.0),
+    ]
+    assert OP._formation_rush(p_before, fm, prm) is None
+
+    # t_deep 側でも同じ境界が適用される
+    p_deep_bounds = [
+        OP.AttackPlayer(agent="p0", deep_site="A", t_deep=4.9),
+        OP.AttackPlayer(agent="p1", deep_site="A", t_deep=25.0),
+        OP.AttackPlayer(agent="p2", deep_site="A", t_deep=25.1),
+    ]
+    assert OP._formation_rush(p_deep_bounds, fm, prm) is None
+
+    # t_form が None ならラッシュにしない
+    assert OP._formation_rush(p_exact, {"is_single_lane": True, "t": None}, prm) is None
+
+
+def test_opening_formation_4_0_when_one_lane_undetermined(monkeypatch):
+    # 全員がスポーン核心を出て、t_form 時点で 4人が単一レーン、1人のレーンが定まらないとき 4-0 かつ is_single_lane=True
+    atk_raw = {f"B{i}": _walk(45, 10, 50, 1, 3) for i in range(3)}
+    # B3 は t=6 までスポーン (10,30) に留まり t=7..8 で B へ出る → t_form >= 7.0
+    atk_raw["B3"] = lambda t: (10, 30) if t <= 6 else (10 + 40 * min(1.0, (t - 6) / 2.0), 45)
+    # U0 は t=2..3 で (25, 45) に出て帰属した後、t>=6 で (30, 45)（fake_lane_of で不定位置）へ移動
+    atk_raw["U0"] = lambda t: (10, 30) if t < 2 else ((25, 45) if t < 6 else (30, 45))
+    rnd = _round(atk_raw)
+    atk, _ = OP._split_teams(rnd)
+    lane_pts = OP._lane_points(CALLOUTS)
+
+    orig_lane_of = OP.lane_of
+
+    def fake_lane_of(p, lp):
+        if abs(p[0] - 30 / W) < 1e-6 and abs(p[1] - 45 / H) < 1e-6:
+            return None
+        return orig_lane_of(p, lp)
+
+    monkeypatch.setattr(OP, "lane_of", fake_lane_of)
+    fm = OP.opening_formation(atk, lane_pts, (10 / W, 30 / H), OP.Params())
+    assert fm["n_assigned"] == 5
+    assert fm["n_total"] == 5
+    assert fm["counts"] == {"B": 4}
+    assert fm["pattern"] == "4-0"
+    assert fm["is_single_lane"] is True
+
+
+def test_opening_formation_none_assigned_is_not_single_lane():
+    # 全員がスポーン核心 (10, 30) 内に留まる
+    atk_raw = {f"S{i}": _stay(10, 30) for i in range(5)}
+    rnd = _round(atk_raw)
+    atk, _ = OP._split_teams(rnd)
+    lane_pts = OP._lane_points(CALLOUTS)
+    fm = OP.opening_formation(atk, lane_pts, (10 / W, 30 / H), OP.Params())
+    assert fm["t"] is None
+    assert fm["n_assigned"] == 0
+    assert fm["counts"] == {}
+    assert fm["is_single_lane"] is False
+
+
+def test_opening_formation_empty_atk():
+    lane_pts = OP._lane_points(CALLOUTS)
+    fm = OP.opening_formation({}, lane_pts, (10 / W, 30 / H), OP.Params())
+    assert fm["t"] is None
+    assert fm["counts"] == {}
+    assert fm["pattern"] == ""
+    assert fm["is_single_lane"] is False
+
+
+def test_formation_rush_tie_breaking_and_site_core_priority():
+    prm = OP.Params(window_t=20.0, rush_min=2)
+    fm = {"is_single_lane": True, "t": 2.0}
+
+    # SITE_CORE 側（by_site）が rush_min を満たせば deep 側（by_deep）より優先
+    p_site_vs_deep = [
+        OP.AttackPlayer(agent="p0", site="A", t_site=10.0, deep_site="B", t_deep=8.0),
+        OP.AttackPlayer(agent="p1", site="A", t_site=11.0, deep_site="B", t_deep=9.0),
+        OP.AttackPlayer(agent="p2", deep_site="B", t_deep=10.0),
+    ]
+    assert OP._formation_rush(p_site_vs_deep, fm, prm) == "A"
+
+    # 同数なら最も早い進入時刻を持つサイトを選ぶ（B の方が 8.0 < 10.0 で早い）
+    p_tie_time = [
+        OP.AttackPlayer(agent="p0", site="A", t_site=10.0),
+        OP.AttackPlayer(agent="p1", site="A", t_site=12.0),
+        OP.AttackPlayer(agent="p2", site="B", t_site=8.0),
+        OP.AttackPlayer(agent="p3", site="B", t_site=15.0),
+    ]
+    assert OP._formation_rush(p_tie_time, fm, prm) == "B"
+
+    # 人数も最早進入時刻も同点なら LANES_ORDER（A, B, C, Mid）の順
+    p_tie_order = [
+        OP.AttackPlayer(agent="p0", site="C", t_site=10.0),
+        OP.AttackPlayer(agent="p1", site="C", t_site=11.0),
+        OP.AttackPlayer(agent="p2", site="B", t_site=10.0),
+        OP.AttackPlayer(agent="p3", site="B", t_site=14.0),
+    ]
+    assert OP._formation_rush(p_tie_order, fm, prm) == "B"
+
+
+
 

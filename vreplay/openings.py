@@ -371,8 +371,116 @@ def _mid_name(lane: str) -> str:
     return "MID" if lane == "Mid" else lane
 
 
+def _formation_lane_at_assign(ser: list, lane_pts: list, spawn, prm: Params) -> tuple[float | None, str | None]:
+    """スポーン核心の外へ出てレーン帰属が付く最初の時刻とレーン。"""
+    if spawn is not None:
+        pred = lambda p: math.dist(p, spawn) > prm.spawn_core_r and lane_of(p, lane_pts) is not None  # noqa: E731
+    else:
+        pred = lambda p: lane_of(p, lane_pts) is not None  # noqa: E731
+    hit = _first_persistent(ser, pred, prm.persist, prm.window_t)
+    if hit is None:
+        return None, None
+    return hit[0], lane_of((hit[1], hit[2]), lane_pts)
+
+
+def opening_formation(atk: dict, lane_pts: list, spawn, prm: Params) -> dict:
+    """全員のレーン帰属が付く最初の時点での攻撃の序盤配置（レーン別人数配分）。"""
+    if not atk:
+        return {
+            "t": None, "counts": {}, "pattern": "", "main_lane": None,
+            "lanes": {}, "n_assigned": 0, "n_total": 0, "is_single_lane": False,
+        }
+    first_t: dict[str, float] = {}
+    for agent, ser in atk.items():
+        t_a, _ = _formation_lane_at_assign(ser, lane_pts, spawn, prm)
+        if t_a is not None:
+            first_t[agent] = t_a
+    t_form = max(first_t.values()) if first_t else None
+    lanes: dict[str, str | None] = {}
+    counts: dict[str, int] = {}
+    if t_form is not None:
+        for agent, ser in atk.items():
+            if agent not in first_t:
+                lanes[agent] = None
+                continue
+            s = _at(ser, t_form)
+            ln = lane_of((s[1], s[2]), lane_pts) if s else None
+            lanes[agent] = ln
+            if ln:
+                counts[ln] = counts.get(ln, 0) + 1
+    else:
+        lanes = {agent: None for agent in atk}
+
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], min(first_t[a] for a, ln in lanes.items() if ln == kv[0])))
+    nums = [n for _, n in ordered]
+    if len(nums) == 1:
+        pattern = f"{nums[0]}-0"
+    else:
+        pattern = "-".join(map(str, nums))
+    main_lane = ordered[0][0] if ordered else None
+    n_assigned = len(first_t)
+    is_single_lane = (n_assigned == len(atk) and len(counts) == 1 and sum(counts.values()) > 0)
+    return {
+        "t": t_form,
+        "counts": counts,
+        "pattern": pattern,
+        "main_lane": main_lane,
+        "lanes": lanes,
+        "n_assigned": n_assigned,
+        "n_total": len(atk),
+        "is_single_lane": is_single_lane,
+    }
+
+
+def _pick_formation_rush_site(by_site: dict[str, tuple[set[str], float]], rush_min: int) -> str | None:
+    """サイト別 (進入選手集合, 最早進入時刻) から rush_min 以上を満たす最優先サイトを選ぶ。"""
+    if not by_site:
+        return None
+    site, (who, _) = max(
+        by_site.items(),
+        key=lambda kv: (
+            len(kv[1][0]),
+            -kv[1][1],
+            -(LANES_ORDER.index(kv[0]) if kv[0] in LANES_ORDER else len(LANES_ORDER)),
+        ),
+    )
+    return site if len(who) >= rush_min else None
+
+
+def _formation_rush(players: list[AttackPlayer], formation: dict | None, prm: Params) -> str | None:
+    """序盤配置が 5-0（単一レーン）のとき、t_form 起点の window_t 以内（t_form <= t <= t_form + window_t）に
+    サイトへ進入すればそのサイトのラッシュ。
+
+    SITE_CORE 側（by_site）が rush_min を満たす場合は deep 側（by_deep）より優先する。
+    各辞書内での同数タイは、最も早い進入時刻を持つサイトを優先し、それも同点なら LANES_ORDER 順で選ぶ。
+    """
+    if not formation or not formation.get("is_single_lane"):
+        return None
+    t_form = formation.get("t")
+    if t_form is None:
+        return None
+    t_end = t_form + prm.window_t
+
+    def _collect(attr_site: str, attr_t: str) -> dict[str, tuple[set[str], float]]:
+        grouped: dict[str, tuple[set[str], float]] = {}
+        for p in players:
+            s = getattr(p, attr_site)
+            t = getattr(p, attr_t)
+            if s and t is not None and t_form <= t <= t_end:
+                who, earliest = grouped.get(s, (set(), math.inf))
+                who.add(p.agent)
+                grouped[s] = (who, min(earliest, t))
+        return grouped
+
+    # SITE_CORE 到達（by_site）が rush_min を満たす場合は deep 到達（by_deep）より優先する
+    site = _pick_formation_rush_site(_collect("site", "t_site"), prm.rush_min)
+    if site is not None:
+        return site
+    return _pick_formation_rush_site(_collect("deep_site", "t_deep"), prm.rush_min)
+
+
 def classify_attack(players: list[AttackPlayer], prm: Params, has_barriers: bool = True,
-                    occ: dict | None = None) -> dict:
+                    occ: dict | None = None, formation: dict | None = None) -> dict:
     """{"label": 日本語ラベル, "type": wait/rush/split/composite/default, "areas": [...]}"""
     cnt = _lane_counts(players, prm.window_t)
     if not players:                       # 攻撃の軌跡が無い（attack_team の食い違いなど）：詰め待ちと取り違えない
@@ -391,6 +499,9 @@ def classify_attack(players: list[AttackPlayer], prm: Params, has_barriers: bool
             if kind == "split":
                 return {"label": f"{LANE_JA.get(areas[0], areas[0])}スプリット", "type": "split", "areas": areas}
             return {"label": f"{'-'.join(_mid_name(a) for a in areas)}複合", "type": "composite", "areas": areas}
+        site = _formation_rush(players, formation, prm)
+        if site:
+            return {"label": f"{LANE_JA.get(site, site)}ラッシュ", "type": "rush", "areas": [site]}
     lane = _default_lane(players, cnt, occ)
     if lane is None:
         return {"label": "Attacker Sideデフォルト", "type": "default", "areas": []}
@@ -478,13 +589,16 @@ def classify_round(round_: dict, tactics: dict, bm, prm: Params = Params(), kb_m
     atk, dfn = _split_teams(round_)
     spawn, _, sites = BR.spawn_and_sites(callouts)
     players = attack_players(atk, bm, lane_pts, prm, spawn=spawn, sites=sites)
+    formation = opening_formation(atk, lane_pts, spawn, prm)
     dyn_zm = zm if (prm.dynamic_zones and not prm.kb_zones and zm) else None
     return {
         "attack": classify_attack(players, prm, has_barriers=bm is not None,
                                   occ=area_occupancy(atk, lane_pts, spawn, prm,
-                                                     callouts=callouts, bm=bm, zone_map=dyn_zm)),
+                                                     callouts=callouts, bm=bm, zone_map=dyn_zm),
+                                  formation=formation),
         "defense": classify_defense(dfn, bm, lane_pts, prm),
         "features": attack_features(players, prm),
+        "formation": formation,
         "players": [asdict(p) for p in players],
         "fallback_v1": bm is None,
     }
