@@ -197,13 +197,17 @@ def _confusion(rs: list, k: str) -> dict:
 
 
 def summarize(rows: list[dict]) -> dict:
-    lab = [r for r in rows if norm_attack(r["truth_attack"])]
+    all_lab = [r for r in rows if norm_attack(r["truth_attack"])]
+    split_excluded = [r for r in all_lab if norm_attack(r["truth_attack"])[0] == "split"]
+    lab = [r for r in all_lab if norm_attack(r["truth_attack"])[0] != "split"]
     b3 = [r for r in lab if r["set"] == "openings_batch3.json"]
     bar = [r for r in lab if not r["fallback_v1"]]
     rush = [r for r in lab if norm_attack(r["truth_attack"])[0] == "rush"]
     kind = lambda r: norm_attack(r["truth_attack"])[0]  # noqa: E731
     return {
         "n_rounds": len(rows), "n_attack_labeled": len(lab),
+        "n_split_truth_excluded": len(split_excluded),
+        "split_truth_keys": [r["key"] for r in split_excluded],
         "attack": {
             "all": {"v1": _acc(lab, "v1"), "v2": _acc(lab, "v2")},
             "batch3": {"v1": _acc(b3, "v1"), "v2": _acc(b3, "v2"),
