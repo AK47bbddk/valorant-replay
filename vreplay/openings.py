@@ -33,7 +33,7 @@ LANE_JA = {"Mid": "ミッド", "A": "A", "B": "B", "C": "C"}
 class Params:
     wait_t: float = 15.0          # 詰め待ちを見る時間
     wait_max: int = 1
-    rush_t: float = 10.0          # ラッシュ（SITE_CORE 到達・深く入る）を見る時間
+    rush_t: float = 12.0          # ラッシュ（SITE_CORE 到達）を見る時間
     rush_min: int = 2
     fast_min: int = 3             # 一団の高速進行の人数
     fast_dwell: float = 4.0       # 中立での滞留（秒）
@@ -41,8 +41,8 @@ class Params:
     rush_depth: float = 0.9       # 「深く入った」：道のりの進み具合 D_atk / (D_atk + D_def)
     wait_depth: float = 0.5       # 詰め待ちは、wait_t までにこの深さへ入った攻撃がいないこと
     composite: bool = False       # 複合（2 レーンに 2 人ずつ）を出す。既定は出さない（検証の節を参照）
-    area_t0: float = 0.0          # デフォルトのエリア：この時間の在室（攻撃スポーンからの直線距離で重みづけ）
-    area_t1: float = 10.0
+    area_t0: float = 2.0          # デフォルトのエリア：この時間の在室（攻撃スポーンからの直線距離で重みづけ）
+    area_t1: float = 9.0
     spawn_core_r: float = 0.12    # 攻撃スポーンのこの半径の中は数えない
     occ_weight: bool = True       # 在室を攻撃スポーンからの直線距離で重みづける
     kb_zones: bool = False        # kb の areas でコールアウトのレーンを付け替える（Ascent の Mid Market → B）
@@ -232,17 +232,15 @@ def _max_site_count(players: list[AttackPlayer], t_max: float) -> int:
 def _rush(players: list[AttackPlayer], prm: Params) -> str | None:
     by_site: dict = {}
     for p in players:
-        if p.site and p.t_site is not None and p.t_site <= prm.rush_t:
+        if p.site and p.t_site is not None and 0 < p.t_site <= prm.rush_t:
             by_site.setdefault(p.site, set()).add(p.agent)
-        if p.deep_site and p.t_deep is not None and p.t_deep <= prm.rush_t:
-            by_site.setdefault(p.deep_site, set()).add(p.agent)
     if by_site:
         site, who = max(by_site.items(), key=lambda kv: len(kv[1]))
         if len(who) >= prm.rush_min:
             return site
     fast: dict = {}
     for p in players:
-        if (p.t_neutral is not None and p.t_def is not None and p.t_def <= prm.fast_t
+        if (p.t_neutral is not None and p.t_def is not None and 0 < p.t_def <= prm.fast_t
                 and p.t_def - p.t_neutral <= prm.fast_dwell and p.lane):
             fast.setdefault(p.lane, []).append(p)
     for lane, ps in fast.items():

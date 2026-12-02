@@ -173,3 +173,55 @@ def test_defense_label_parsing():
 def test_round_without_attacker_tracks_is_unknown_not_wait():
     r = OP.classify_round({"attack_team": 9, "tracks": {"2:Jett": _track(_stay(110, 30))}}, TACTICS, _bm())
     assert r["attack"]["type"] == "unknown"
+
+
+def test_rush_ignores_t0_site_arrival():
+    # t=0 の誤検出でサイト上にいる扱いになってもラッシュとして数えない
+    def at_site_t0_then_main(t):
+        return (104, 45) if t <= 1 else (50, 45)
+
+    atk = {f"R{i}": at_site_t0_then_main for i in range(2)}
+    atk.update(_spawn_in(3))
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["attack"]["type"] == "default"
+    assert r["attack"]["label"] == "Bデフォルト"
+
+
+def test_rush_does_not_trigger_on_deep_site_only():
+    # depth >= 0.9 (x=94) に到達しても SITE_CORE (x=104) に入らなければラッシュにならない
+    atk = {f"R{i}": _walk(45, 10, 94, 1, 8) for i in range(3)}
+    atk.update(_spawn_in(2))
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["features"]["n_deep_rush"] == 3
+    assert r["features"]["n_site_rush"] == 0
+    assert r["attack"]["type"] == "default"
+    assert r["attack"]["label"] == "Bデフォルト"
+
+
+def test_rush_t_boundary_inclusive_and_exclusive():
+    # 期限内 (t_site=12 <= rush_t=12) はラッシュ、期限超過 (t_site=13 > 12) はラッシュにならない
+    prm = OP.Params(rush_t=12.0)
+    atk_in = {f"R{i}": _walk(45, 10, 104, 2, 12) for i in range(2)}
+    atk_in.update(_spawn_in(3))
+    r_in = OP.classify_round(_round(atk_in), TACTICS, _bm(), prm)
+    assert r_in["attack"]["type"] == "rush"
+    assert r_in["attack"]["label"] == "Bラッシュ"
+
+    atk_out = {f"R{i}": _walk(45, 10, 104, 2, 13) for i in range(2)}
+    atk_out.update(_spawn_in(3))
+    r_out = OP.classify_round(_round(atk_out), TACTICS, _bm(), prm)
+    assert r_out["attack"]["type"] == "default"
+    assert r_out["attack"]["label"] == "Bデフォルト"
+
+
+def test_fast_rush_ignores_t0_def_barrier():
+    # fast 経路 (3人以上) でも t_def == 0 の到達は数えない
+    def at_def_t0_then_main(t):
+        return (110, 50) if t <= 1 else (50, 45)
+
+    atk = {f"R{i}": at_def_t0_then_main for i in range(3)}
+    atk.update(_spawn_in(2))
+    r = OP.classify_round(_round(atk), TACTICS, _bm())
+    assert r["attack"]["type"] == "default"
+    assert r["attack"]["label"] == "Bデフォルト"
+
