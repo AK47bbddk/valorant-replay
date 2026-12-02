@@ -46,6 +46,7 @@ class Params:
     spawn_core_r: float = 0.12    # 攻撃スポーンのこの半径の中は数えない
     occ_weight: bool = True       # 在室を攻撃スポーンからの直線距離で重みづける
     kb_zones: bool = False        # kb の areas でコールアウトのレーンを付け替える（Ascent の Mid Market → B）
+    dynamic_zones: bool = True    # kb_zones=False 時、境界コールアウトを軌跡の遷移先と確定在室で動的に帰属させる
     window_t: float = 20.0        # デフォルト・複合を数える時間
     persist: int = 2              # 「中立に入った」は連続 persist 点で成り立つこと（誤検出の 1 点を除く）
     def_t: float = 7.0            # 防衛の配置を見る時刻（v1 の defense_counts7 と同じ）
@@ -264,22 +265,92 @@ def _split(players: list[AttackPlayer], cnt: dict, prm: Params) -> tuple[str, li
     return "composite", lanes2[:2]
 
 
-def area_occupancy(atk: dict, lane_pts: list, spawn, prm: Params) -> dict:
+def _callout_zones(callouts: list, zone_map: dict) -> list[tuple[str, str | None, float, float]]:
+    out = []
+    for c in callouts or []:
+        sup = str(c.get("super") or "")
+        if sup in LANES_ORDER:
+            alt = zone_map.get(f"{sup} {c.get('name')}")
+            out.append((sup, alt, float(c["x"]), float(c["y"])))
+    return out
+
+
+def _nearest_zone(p, zpts: list) -> tuple[str | None, str | None]:
+    if not zpts:
+        return None, None
+    c = min(zpts, key=lambda c: (c[2] - p[0]) ** 2 + (c[3] - p[1]) ** 2)
+    return c[0], c[1]
+
+
+def _confirmed_dest(ser: list, zpts: list, bm, spawn, prm: Params) -> str | None:
+    """area_t0..window_t で最も奥（防衛側）にある非境界コールアウトのレーン。"""
+    best = None
+    best_d = -math.inf
+    for t, x, y in ser:
+        if not (prm.area_t0 - 1e-9 <= t <= prm.window_t + 1e-9):
+            continue
+        sup, alt = _nearest_zone((x, y), zpts)
+        if not sup or alt is not None:
+            continue
+        d = (bm.depth((x, y)) or 0.0) if bm is not None else math.dist((x, y), spawn)
+        if d > best_d:
+            best_d, best = d, sup
+    return best
+
+
+def area_occupancy(atk: dict, lane_pts: list, spawn, prm: Params,
+                   callouts: list | None = None, bm=None, zone_map: dict | None = None) -> dict:
     """area_t0..area_t1 秒の攻撃の在室をレーンごとに足す（攻撃スポーンからの直線距離で重みづけ、スポーンの中は除く）。
-    バリアの際はレーンの見分けがつかず、入った瞬間・最も奥の点だけでは揺れるので、時間で均す。"""
+    バリアの際はレーンの見分けがつかず、入った瞬間・最も奥の点だけでは揺れるので、時間で均す。
+    zone_map がある境界コールアウトは、各プレイヤーの遷移先（非境界の最奥点）→ チームの確定在室で動的に帰属させる。"""
     occ: dict = {}
     if spawn is None:
         return occ
-    for ser in atk.values():
+    zpts = _callout_zones(callouts, zone_map) if (zone_map and callouts) else None
+    if not zpts:
+        for ser in atk.values():
+            for t, x, y in ser:
+                if not (prm.area_t0 <= t <= prm.area_t1):
+                    continue
+                d = math.dist((x, y), spawn)
+                if d <= prm.spawn_core_r:
+                    continue
+                ln = lane_of((x, y), lane_pts)
+                if ln:
+                    occ[ln] = occ.get(ln, 0.0) + (d if prm.occ_weight else 1.0)
+        return occ
+
+    samples = []
+    conf_occ: dict = {}
+    ambig_agents = set()
+    for ag, ser in atk.items():
         for t, x, y in ser:
             if not (prm.area_t0 <= t <= prm.area_t1):
                 continue
             d = math.dist((x, y), spawn)
             if d <= prm.spawn_core_r:
                 continue
-            ln = lane_of((x, y), lane_pts)
-            if ln:
-                occ[ln] = occ.get(ln, 0.0) + (d if prm.occ_weight else 1.0)
+            sup, alt = _nearest_zone((x, y), zpts)
+            if not sup:
+                continue
+            w = d if prm.occ_weight else 1.0
+            samples.append((ag, sup, alt, w))
+            if alt is None:
+                conf_occ[sup] = conf_occ.get(sup, 0.0) + w
+            else:
+                ambig_agents.add(ag)
+
+    dest = {ag: _confirmed_dest(atk[ag], zpts, bm, spawn, prm) for ag in ambig_agents}
+    for ag, sup, alt, w in samples:
+        if alt is None:
+            ln = sup
+        elif dest.get(ag) in (sup, alt):
+            ln = dest[ag]
+        elif conf_occ.get(alt, 0.0) > conf_occ.get(sup, 0.0):
+            ln = alt
+        else:
+            continue
+        occ[ln] = occ.get(ln, 0.0) + w
     return occ
 
 
@@ -402,13 +473,16 @@ def classify_round(round_: dict, tactics: dict, bm, prm: Params = Params(), kb_m
     """1 ラウンドの攻撃・防衛のラベルと特徴量。bm が None（バリアの無いマップ）なら攻撃は v1 相当
     （詰め待ち・ラッシュ・スプリットを出さず、在室が最大のレーンのデフォルト）。"""
     callouts = (tactics or {}).get("callouts_placed")
-    lane_pts = _lane_points(callouts, kb_zone_map(kb_map) if prm.kb_zones else None)
+    zm = kb_zone_map(kb_map)
+    lane_pts = _lane_points(callouts, zm if prm.kb_zones else None)
     atk, dfn = _split_teams(round_)
     spawn, _, sites = BR.spawn_and_sites(callouts)
     players = attack_players(atk, bm, lane_pts, prm, spawn=spawn, sites=sites)
+    dyn_zm = zm if (prm.dynamic_zones and not prm.kb_zones and zm) else None
     return {
         "attack": classify_attack(players, prm, has_barriers=bm is not None,
-                                  occ=area_occupancy(atk, lane_pts, spawn, prm)),
+                                  occ=area_occupancy(atk, lane_pts, spawn, prm,
+                                                     callouts=callouts, bm=bm, zone_map=dyn_zm)),
         "defense": classify_defense(dfn, bm, lane_pts, prm),
         "features": attack_features(players, prm),
         "players": [asdict(p) for p in players],
