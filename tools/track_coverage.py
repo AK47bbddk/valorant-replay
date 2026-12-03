@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -32,6 +33,147 @@ def _new_stats() -> dict:
         "miss_whole": 0, "miss_start": 0, "miss_mid": 0, "miss_end": 0,
         "rescued": 0, "swapped": 0,
     }
+
+
+def _new_visible_stats() -> dict:
+    return {
+        "unknown": 0,
+        "0.5": {"vis_denom": 0, "vis_det": 0, "vis_any": 0, "occ_denom": 0, "occ_det": 0, "occ_any": 0},
+        "1.0": {"vis_denom": 0, "vis_det": 0, "vis_any": 0, "occ_denom": 0, "occ_det": 0, "occ_any": 0},
+    }
+
+
+def _new_cause_stats() -> dict:
+    return {
+        "total_miss": 0,
+        "unknown": 0,
+        "occluded": 0,
+        "margin": 0,
+        "no_candidate": 0,
+        "no_candidate_with_unassigned": 0,
+        "other": 0,
+    }
+
+
+def _alive_ts_by_player(players: list[tuple[int, str]], deaths: dict) -> dict[tuple[int, str], list[int]]:
+    res: dict[tuple[int, str], list[int]] = {}
+    for key in players:
+        d_sec = deaths.get(key)
+        lim = 32.0 if d_sec is None else min(float(d_sec), 32.0)
+        res[key] = [t for t in range(32) if t < lim]
+    return res
+
+
+def _gt_positions_by_t(saved_trk: dict | None,
+                       alive_by_p: dict[tuple[int, str], list[int]]) -> dict[int, dict[tuple[int, str], tuple[float, float]]]:
+    """保存済み軌跡から、生存秒 t（整数秒丸め一致）ごとの正解位置辞書を作る。"""
+    gt_by_t: dict[int, dict[tuple[int, str], tuple[float, float]]] = {}
+    if not saved_trk:
+        return gt_by_t
+    for key, alive_ts in alive_by_p.items():
+        pts = saved_trk.get(key) or []
+        by_t = {int(round(p[0])): (float(p[1]), float(p[2])) for p in pts}
+        for t in alive_ts:
+            if t in by_t:
+                gt_by_t.setdefault(t, {})[key] = by_t[t]
+    return gt_by_t
+
+
+def _is_occluded(gt_at_t: dict[tuple[int, str], tuple[float, float]],
+                 key: tuple[int, str], thresh: float) -> bool:
+    if thresh <= 0.0:
+        return False
+    gx, gy = gt_at_t[key]
+    for other_key, (ox, oy) in gt_at_t.items():
+        if other_key != key and math.hypot(gx - ox, gy - oy) < thresh:
+            return True
+    return False
+
+
+def _score_visible_round(vis_st: dict, trk: dict, saved_trk: dict | None,
+                         players: list[tuple[int, str]], deaths: dict,
+                         icon_frac: float | None) -> None:
+    """1 ラウンド分の可視カバー率（k=0.5, 1.0）と判定不能件数を vis_st に加算する。"""
+    alive_by_p = _alive_ts_by_player(players, deaths)
+    gt_by_t = _gt_positions_by_t(saved_trk, alive_by_p)
+    d_base = float(icon_frac) if icon_frac is not None else 0.0
+    for key in players:
+        pts = trk.get(key) or []
+        trk_by_t = {int(round(p[0])): p[4] for p in pts}
+        for t in alive_by_p[key]:
+            gt_at_t = gt_by_t.get(t)
+            if not gt_at_t or key not in gt_at_t:
+                vis_st["unknown"] += 1
+                continue
+            src = trk_by_t.get(t)
+            has_any = src is not None
+            has_det = src == "det"
+            for k_str, k_val in (("0.5", 0.5), ("1.0", 1.0)):
+                bucket = vis_st[k_str]
+                if _is_occluded(gt_at_t, key, k_val * d_base):
+                    bucket["occ_denom"] += 1
+                    if has_det:
+                        bucket["occ_det"] += 1
+                    if has_any:
+                        bucket["occ_any"] += 1
+                else:
+                    bucket["vis_denom"] += 1
+                    if has_det:
+                        bucket["vis_det"] += 1
+                    if has_any:
+                        bucket["vis_any"] += 1
+
+
+def _index_frames_by_t(frames: list[dict]) -> dict[int, dict]:
+    by_t: dict[int, tuple[float, dict]] = {}
+    for fr in frames:
+        tf = float(fr["t"])
+        ti = int(round(tf))
+        diff = abs(tf - ti)
+        if ti not in by_t or diff < by_t[ti][0]:
+            by_t[ti] = (diff, fr)
+    return {ti: fr for ti, (_, fr) in by_t.items()}
+
+
+def _score_causes_round(cst: dict, trk: dict, saved_trk: dict | None,
+                        frames: list[dict], players: list[tuple[int, str]],
+                        deaths: dict, icon_frac: float | None) -> None:
+    """1 ラウンド分の欠け（any 未取得）を優先順位付きで原因別分類し cst に加算する。"""
+    alive_by_p = _alive_ts_by_player(players, deaths)
+    gt_by_t = _gt_positions_by_t(saved_trk, alive_by_p)
+    frame_by_t = _index_frames_by_t(frames)
+    d_thresh = float(icon_frac) if icon_frac is not None else 0.0
+    for key in players:
+        pts = trk.get(key) or []
+        trk_by_t = {int(round(p[0])): p[4] for p in pts}
+        for t in alive_by_p[key]:
+            if t in trk_by_t:
+                continue
+            cst["total_miss"] += 1
+            gt_at_t = gt_by_t.get(t)
+            if not gt_at_t or key not in gt_at_t:
+                cst["unknown"] += 1
+                continue
+            if _is_occluded(gt_at_t, key, d_thresh):
+                cst["occluded"] += 1
+                continue
+            gx, gy = gt_at_t[key]
+            fr = frame_by_t.get(t) or {}
+            found = fr.get("found") or []
+            if any((int(f["team"]), f["agent"]) != key
+                   and math.hypot(gx - float(f["x"]), gy - float(f["y"])) <= d_thresh
+                   for f in found):
+                cst["margin"] += 1
+                continue
+            if not any(math.hypot(gx - float(f["x"]), gy - float(f["y"])) <= d_thresh
+                       for f in found):
+                cst["no_candidate"] += 1
+                unassigned = fr.get("unassigned") or []
+                if any(math.hypot(gx - float(u["x"]), gy - float(u["y"])) <= d_thresh
+                       for u in unassigned):
+                    cst["no_candidate_with_unassigned"] += 1
+                continue
+            cst["other"] += 1
 
 
 def _score_round(st: dict, trk: dict, players: list[tuple[int, str]], deaths: dict) -> None:
@@ -121,6 +263,40 @@ def _print_table(results: dict[str, dict]) -> None:
               f"{st['miss_start']:>6} {st['miss_mid']:>6} {st['miss_end']:>6}")
 
 
+def _print_visible_table(title: str, results: dict[str, dict]) -> None:
+    print(f"\n[{title}]")
+    hdr = (f"{'condition':<18} {'k':>4} {'vis_den':>7} {'v_det%':>7} {'v_any%':>7} "
+           f"{'occ_den':>7} {'o_det%':>7} {'o_any%':>7} {'unk':>5}")
+    print(hdr)
+    print("-" * len(hdr))
+    for name, st in results.items():
+        vis = st.get("visible")
+        if not vis:
+            continue
+        for k_str in ("0.5", "1.0"):
+            b = vis[k_str]
+            print(f"{name:<18} {k_str:>4} {b['vis_denom']:>7} "
+                  f"{_fmt_pct(b['vis_det'], b['vis_denom']):>7} "
+                  f"{_fmt_pct(b['vis_any'], b['vis_denom']):>7} "
+                  f"{b['occ_denom']:>7} "
+                  f"{_fmt_pct(b['occ_det'], b['occ_denom']):>7} "
+                  f"{_fmt_pct(b['occ_any'], b['occ_denom']):>7} "
+                  f"{vis['unknown']:>5}")
+
+
+def _print_causes_table(cond: str, overall: dict, per_map: dict[str, dict]) -> None:
+    print(f"\n[causes: {cond}]")
+    hdr = (f"{'scope':<10} {'miss':>6} {'occl':>6} {'margin':>6} "
+           f"{'no_cand':>7} {'(unass)':>7} {'other':>6} {'unk':>5}")
+    print(hdr)
+    print("-" * len(hdr))
+    rows = [("overall", overall), *[(m, per_map[m]) for m in MAPS if m in per_map]]
+    for scope, c in rows:
+        print(f"{scope:<10} {c['total_miss']:>6} {c['occluded']:>6} {c['margin']:>6} "
+              f"{c['no_candidate']:>7} {c['no_candidate_with_unassigned']:>7} "
+              f"{c['other']:>6} {c['unknown']:>5}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=r"C:\Users\Aokki\trackr1\data")
@@ -129,6 +305,9 @@ def main() -> None:
     ap.add_argument("--config", default=str(ROOT / "config" / "default.yaml"))
     ap.add_argument("--base", default="730bf54")
     ap.add_argument("--ablation", action="store_true")
+    ap.add_argument("--visible", action="store_true")
+    ap.add_argument("--causes", action="store_true")
+    ap.add_argument("--cause-condition", default="new(config)")
     ap.add_argument("--json")
     a = ap.parse_args()
 
@@ -156,7 +335,12 @@ def main() -> None:
     stats: dict[str, dict] = {name: _new_stats() for name, _, _ in variants}
     if saved_idx:
         stats["saved"] = _new_stats()
+    if a.visible:
+        for st in stats.values():
+            st["visible"] = _new_visible_stats()
     per_map: dict[str, dict[str, dict]] = {}
+    cause_stats = _new_cause_stats() if a.causes else None
+    per_map_causes: dict[str, dict] = {}
 
     data_root = Path(a.data)
     icons_root = Path(a.map_icons) if a.map_icons else None
@@ -178,11 +362,19 @@ def main() -> None:
         players = [(int(p["team"]), p["agent"]) for p in rep["players"]]
         rounds = sorted({int(f["round"]) for f in det["frames"]})
         per_map[m] = {name: _new_stats() for name in stats}
+        if a.visible:
+            for st in per_map[m].values():
+                st["visible"] = _new_visible_stats()
+        if a.causes:
+            per_map_causes[m] = _new_cause_stats()
 
         for rnum in rounds:
             n_rounds += 1
             frames = [f for f in det["frames"] if int(f["round"]) == rnum]
             ctx = TM_TOOL.context(rep, rnum)
+            sk = (m, rnum, rep.get("team1"), rep.get("team2"))
+            saved_trk = saved_idx.get(sk) if saved_idx else None
+
             for name, mod, flags in variants:
                 res_d: dict = {}
                 swp_d: dict = {}
@@ -194,16 +386,36 @@ def main() -> None:
                 stats[name]["swapped"] += len(swp_d)
                 per_map[m][name]["rescued"] += len(res_d)
                 per_map[m][name]["swapped"] += len(swp_d)
-            if saved_idx:
-                sk = (m, rnum, rep.get("team1"), rep.get("team2"))
-                if sk in saved_idx:
-                    _score_round(stats["saved"], saved_idx[sk], players, ctx["deaths"])
-                    _score_round(per_map[m]["saved"], saved_idx[sk], players, ctx["deaths"])
+                if a.visible:
+                    _score_visible_round(stats[name]["visible"], trk, saved_trk, players, ctx["deaths"], icon_frac)
+                    _score_visible_round(per_map[m][name]["visible"], trk, saved_trk, players, ctx["deaths"], icon_frac)
+                if a.causes and name == a.cause_condition:
+                    assert cause_stats is not None
+                    _score_causes_round(cause_stats, trk, saved_trk, frames, players, ctx["deaths"], icon_frac)
+                    _score_causes_round(per_map_causes[m], trk, saved_trk, frames, players, ctx["deaths"], icon_frac)
+            if saved_idx and sk in saved_idx:
+                _score_round(stats["saved"], saved_idx[sk], players, ctx["deaths"])
+                _score_round(per_map[m]["saved"], saved_idx[sk], players, ctx["deaths"])
+                if a.visible:
+                    _score_visible_round(stats["saved"]["visible"], saved_idx[sk], saved_idx[sk], players, ctx["deaths"], icon_frac)
+                    _score_visible_round(per_map[m]["saved"]["visible"], saved_idx[sk], saved_idx[sk], players, ctx["deaths"], icon_frac)
 
     print(f"Rounds: {n_rounds}")
     _print_table(stats)
+    if a.visible:
+        _print_visible_table("visible: overall", stats)
+        for m in MAPS:
+            _print_visible_table(f"visible: {m}", per_map[m])
+    if a.causes and cause_stats is not None:
+        _print_causes_table(a.cause_condition, cause_stats, per_map_causes)
     if a.json:
-        out = {"rounds": n_rounds, "overall": stats, "per_map": per_map}
+        out: dict = {"rounds": n_rounds, "overall": stats, "per_map": per_map}
+        if a.causes and cause_stats is not None:
+            out["causes"] = {
+                "condition": a.cause_condition,
+                "overall": cause_stats,
+                "per_map": per_map_causes,
+            }
         Path(a.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), "utf-8")
 
 

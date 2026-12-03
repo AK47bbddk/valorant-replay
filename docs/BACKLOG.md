@@ -30,6 +30,7 @@
 
 | ID | 状態 | タイトル | 指示書 | 主な対象ファイル | 完了条件 / 確認方法 |
 |---|---|---|---|---|---|
+| `tracking-measure-r1` | `DONE` | 可視カバー率と Precision 併記の測定基盤（`--visible` / `--causes` / `precision_sample.py`） | [tracking-measure-r1.md](tasks/tracking-measure-r1.md) | `tools/track_coverage.py`, `tools/precision_sample.py`, `tests/test_track_measure_r1.py` | `off_r2` 公称値一致（`det 5728 / any 7254 / whole 0`）、可視カバー率 `vis_det 82.8%(0.5D)/85.3%(1.0D)`・`vis_any 99.4%(0.5D)/99.3%(1.0D)`、`A_r1`→`B_020_only` 差分 86 件から 40 件目視分類で Precision `7.5% (3/40)`（本物 3 / 誤同定 10 / 偽位置 27 / 重複 0）、`task/tracking-measure-r1` コミット済み |
 | `pr-preview-artifacts` | `DONE` | PR レビュー用のサンプル出力（HTML/ミニマップ画像要約）自動生成スクリプト | [pr-preview-artifacts.md](tasks/pr-preview-artifacts.md) | `tools/pr_preview.py`, `tests/test_pr_preview.py` | コード diff を読まなくても変更の見た目を PR 上で確認できるサマリーを生成できる。PR #17 マージ済み |
 
 ---
