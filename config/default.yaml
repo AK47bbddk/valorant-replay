@@ -148,7 +148,7 @@ tactics:
     cap_over: 0.62           # HUD の生存人数を超えても、顔の点がこれ以上なら残す（読み違いの 0/0・2/0 対策。null で切）
     exclusive_dist: 0.06     # track_fix4：同じエージェント・別チームの 2 件がこの距離以内なら、1 つのアイコンの二重割当てとみて
                              # 点の高い方だけ残す（別エージェント同士の近接は対象外。null で切）
-    neg_diff: 0.15           # track_fix5：設置物等の負テンプレート（vreplay/neg_icons/*.png）のスコアが
+    neg_diff: 0.20           # track_fix5 / tracking-detector-r2（0.15→0.20）：設置物等の負テンプレート（vreplay/neg_icons/*.png）のスコアが
                              # 顔の score + neg_diff 以上なら設置物として落とす（null で切）
   # 時系列の照合前の統合（recall4 第4手）：同じラウンドの前後 window 秒で点が strong 以上の検出を prior にし、
   # 近くの候補の点に bonus を足して照合し直す（search なら見失った位置の周りを thr−relax で探し直す）。

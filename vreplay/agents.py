@@ -369,7 +369,8 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
           prior_move: float = 0.08, prior_relax: float = 0.06, prior_search: bool = True,
           exclusive_dist: float | None = None,
           neg_icons: dict[str, np.ndarray] | None = None, neg_diff: float | None = None,
-          team_masks: dict[int, np.ndarray] | None = None) -> list[dict]:
+          team_masks: dict[int, np.ndarray] | None = None,
+          neg_roster_gate: bool = False) -> list[dict]:
     """ミニマップ 1 枚で、誰がどこにいるか。
     ① 縁の輪（暖色・寒色・観戦中の黄色）から、アイコンらしい場所の候補を多めに拾う（重なったアイコンも
        拾えるよう、近い候補も残す）
@@ -418,7 +419,9 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
         捨てた方は debug に理由 "exclusive" で足す
     track_fix5 のスイッチ（既定は切）：
       neg_icons / neg_diff: Yoru のテザーや Chamber のアンカー等の設置物負テンプレートとの照合スコアが
-        エージェントの顔の score + neg_diff 以上なら設置物とみなして捨てる（理由 "neg"）"""
+        エージェントの顔の score + neg_diff 以上なら設置物とみなして捨てる（理由 "neg"）。
+      neg_roster_gate: 既定 False。True のとき、試合ロスター（teams）に Yoru がいなければ yoru_* の
+        負テンプレートを適用しない（r2 全マップ検証で ascent の any が悪化したため既定は False）"""
     if img is None or img.size == 0:
         return []
     H, W = img.shape[:2]
@@ -815,12 +818,18 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
             kept.add((t, a))
 
     if neg_icons and neg_diff is not None and out:
-        out, neg_lost = filter_neg(img, out, neg_icons, D, face_inner=face_inner, gray_w=gray_w, neg_diff=neg_diff)
-        if debug is not None:
-            for e in neg_lost:
-                debug.append({"x": round(e["x"], 4), "y": round(e["y"], 4), "color": e.get("rim"),
-                              "agent": e["agent"], "score": e["score"], "second": None, "second_agent": None,
-                              "faces": {}, "ring": e.get("ring", 0.0), "reason": "neg"})
+        use_neg = neg_icons
+        if neg_roster_gate:
+            roster = {str(a).lower() for t in (1, 2) for a in (teams.get(t) or [])}
+            if "yoru" not in roster:
+                use_neg = {k: v for k, v in neg_icons.items() if not k.lower().startswith("yoru_")}
+        if use_neg:
+            out, neg_lost = filter_neg(img, out, use_neg, D, face_inner=face_inner, gray_w=gray_w, neg_diff=neg_diff)
+            if debug is not None:
+                for e in neg_lost:
+                    debug.append({"x": round(e["x"], 4), "y": round(e["y"], 4), "color": e.get("rim"),
+                                  "agent": e["agent"], "score": e["score"], "second": None, "second_agent": None,
+                                  "faces": {}, "ring": e.get("ring", 0.0), "reason": "neg"})
 
     if exclusive_dist is not None:
         out, lost = exclusive(out, exclusive_dist)

@@ -82,3 +82,39 @@ def test_params_include_fix5_keys():
     assert TT._agent_match_params(cfg)["neg_diff"] == 0.15
     tk = TT._track_params(cfg)
     assert tk["lone_span"] == 8.0 and tk["early_enemy_sec"] == 15.0
+
+
+def test_neg_roster_gate_skips_yoru_tether_when_yoru_absent():
+    # tether パッチ上では Omen より yoru_tether のスコアが 0.15 以上高くなるように構成
+    tether = np.full((64, 64, 3), 40, np.uint8)
+    cv2.rectangle(tether, (16, 16), (48, 48), (230, 230, 230), -1)
+    cv2.line(tether, (16, 32), (48, 32), (20, 20, 220), 8)
+    omen_icon = tether.copy()
+    cv2.rectangle(omen_icon, (16, 16), (48, 30), (30, 180, 30), -1)
+    icons = {"Omen": omen_icon, "Yoru": _icon(1)}
+
+    img = _minimap({"Omen": tether}, [("Omen", "warm", 0.7, 0.7)], frac=0.06)
+    neg = {"yoru_tether": tether}
+
+    # Yoru 不在 + neg_roster_gate=True → yoru_tether を適用せず残る
+    kept_gate = AG.match(img, icons, {1: ["Omen"], 2: []}, {"warm": 1, "cool": 2},
+                         thr=0.3, margin=0.0, neg_icons=neg, neg_diff=0.15,
+                         neg_roster_gate=True)
+    assert len(kept_gate) == 1 and kept_gate[0]["agent"] == "Omen"
+
+    # Yoru 不在 + neg_roster_gate=False（既定）→ yoru_tether が効いて却下される
+    dbg_nogate: list[dict] = []
+    kept_nogate = AG.match(img, icons, {1: ["Omen"], 2: []}, {"warm": 1, "cool": 2},
+                           thr=0.3, margin=0.0, neg_icons=neg, neg_diff=0.15,
+                           neg_roster_gate=False, debug=dbg_nogate)
+    assert kept_nogate == []
+    assert any(d.get("reason") == "neg" for d in dbg_nogate)
+
+    # Yoru 在籍 + neg_roster_gate=True → yoru_tether が効いて却下される
+    dbg_yoru: list[dict] = []
+    kept_yoru = AG.match(img, icons, {1: ["Omen", "Yoru"], 2: []}, {"warm": 1, "cool": 2},
+                         thr=0.3, margin=0.0, neg_icons=neg, neg_diff=0.15,
+                         neg_roster_gate=True, debug=dbg_yoru)
+    assert kept_yoru == []
+    assert any(d.get("reason") == "neg" for d in dbg_yoru)
+
