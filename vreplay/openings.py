@@ -481,7 +481,7 @@ def _formation_rush(players: list[AttackPlayer], formation: dict | None, prm: Pa
 
 def classify_attack(players: list[AttackPlayer], prm: Params, has_barriers: bool = True,
                     occ: dict | None = None, formation: dict | None = None) -> dict:
-    """{"label": 日本語ラベル, "type": wait/rush/split/composite/default, "areas": [...]}"""
+    """{"label": 日本語ラベル, "type": wait/rush/composite/default, "areas": [...]}"""
     cnt = _lane_counts(players, prm.window_t)
     if not players:                       # 攻撃の軌跡が無い（attack_team の食い違いなど）：詰め待ちと取り違えない
         return {"label": "不明", "type": "unknown", "areas": []}
@@ -493,12 +493,11 @@ def classify_attack(players: list[AttackPlayer], prm: Params, has_barriers: bool
         site = _rush(players, prm)
         if site:
             return {"label": f"{LANE_JA.get(site, site)}ラッシュ", "type": "rush", "areas": [site]}
-        sp = _split(players, cnt, prm)
-        if sp and (sp[0] == "split" or prm.composite):
-            kind, areas = sp
-            if kind == "split":
-                return {"label": f"{LANE_JA.get(areas[0], areas[0])}スプリット", "type": "split", "areas": areas}
-            return {"label": f"{'-'.join(_mid_name(a) for a in areas)}複合", "type": "composite", "areas": areas}
+        if prm.composite:
+            sp = _split(players, cnt, prm)
+            if sp and sp[0] == "composite":
+                _, areas = sp
+                return {"label": f"{'-'.join(_mid_name(a) for a in areas)}複合", "type": "composite", "areas": areas}
         site = _formation_rush(players, formation, prm)
         if site:
             return {"label": f"{LANE_JA.get(site, site)}ラッシュ", "type": "rush", "areas": [site]}

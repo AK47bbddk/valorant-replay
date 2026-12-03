@@ -483,5 +483,65 @@ def test_formation_rush_tie_breaking_and_site_core_priority():
     assert OP._formation_rush(p_tie_order, fm, prm) == "B"
 
 
+def test_split_shape_falls_back_to_default():
+    # A レーンから2人・B レーンから2人がそれぞれ window_t(20s) 以内（かつ rush_t=12s 超過）に B サイトへ進入
+    def a_to_b_site(t):
+        if t <= 9:
+            return (10 + 40 * min(1.0, max(0.0, t / 3.0)), 15)
+        if t <= 15:
+            return (50 + 54 * ((t - 9) / 6.0), 15)
+        return (104, 15 + 30 * min(1.0, (t - 15) / 3.0))
 
+    def b_to_b_site(t):
+        if t <= 9:
+            return (10 + 40 * min(1.0, max(0.0, t / 3.0)), 45)
+        return (50 + 54 * min(1.0, (t - 9) / 9.0), 45)
+
+    atk = {"A0": a_to_b_site, "A1": a_to_b_site, "B0": b_to_b_site, "B1": b_to_b_site}
+    atk.update(_spawn_in(1))
+    rnd = _round(atk)
+    r = OP.classify_round(rnd, TACTICS, _bm())
+    assert r["attack"]["type"] == "default"
+    assert r["attack"]["type"] != "split"
+
+    # 前提確認: _split 自体は ("split", ["B"]) を返す入力であること
+    atk_t, _ = OP._split_teams(rnd)
+    players = [OP.AttackPlayer(agent=p["agent"], t_neutral=p["t_neutral"],
+                               lane=p["lane"], site=p["site"], t_site=p["t_site"])
+               for p in r["players"] if p["agent"] in atk_t]
+    cnt = OP._lane_counts(players, OP.Params().window_t)
+    assert OP._split(players, cnt, OP.Params()) == ("split", ["B"])
+
+    # composite=True でも split 形は split にも composite にもならず default へ落ちる
+    r_comp = OP.classify_round(rnd, TACTICS, _bm(), OP.Params(composite=True))
+    assert r_comp["attack"]["type"] == "default"
+
+
+def test_summarize_excludes_split_truth():
+    def _row(key, truth_attack, v2, v2_type="default", m="Haven", s="openings_batch3.json"):
+        return {
+            "key": key, "set": s, "map": m, "fallback_v1": False,
+            "truth_attack": truth_attack, "v1": "Aデフォルト", "v2": v2, "v2_type": v2_type,
+            "truth_defense": "",
+        }
+
+    rows = [
+        _row("k_def", "Aデフォルト", "Aデフォルト"),
+        _row("k_rush", "Bラッシュ", "Bラッシュ", v2_type="rush"),
+        _row("k_sp1", "Bスプリット", "MIDデフォルト", m="Abyss"),
+        _row("k_sp2", "Cスプリット", "Cデフォルト", m="Haven"),
+    ]
+    summ = E.summarize(rows)
+    assert summ["n_rounds"] == 4
+    assert summ["n_attack_labeled"] == 2
+    assert summ["n_split_truth_excluded"] == 2
+    assert summ["split_truth_keys"] == ["k_sp1", "k_sp2"]
+    assert summ["attack"]["all"]["v2"] == (2, 2)
+    assert summ["attack"]["batch3"]["v2"] == (2, 2)
+    assert summ["attack"]["barrier_maps_only"]["v2"] == (2, 2)
+    assert "split" not in summ["by_truth_type"]
+    assert "Abyss" not in summ["by_map"]
+    assert summ["by_map"]["Haven"]["v2"] == (2, 2)
+    assert summ["rush_recall"]["v2"] == (1, 1)
+    assert all(not k.startswith("split->") for k in summ["confusion_type_v2"])
 
