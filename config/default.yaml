@@ -119,7 +119,7 @@ tactics:
     backfill_start: true     # 最初の実点より前の格子時刻（0..t_first）を自陣スポーンから補完する
   # エージェントの照合の厳しさ。数字は tools/agents_eval.py で実データを数えてから直す
   agent_match:
-    thr: 0.62                # 2026-11-14 recall4：face_inner 0.38・self_norm で点が全体に上がるぶん 0.58→0.62
+    thr: 0.58                # tracking-detector-r1：0.62→0.58（Neon 等の thr 落ち救済。excess 微増・dup_ta=0 を確認済み）
     margin: 0.06
     crowded_margin: 0.10
     min_face_std: 12
@@ -138,7 +138,7 @@ tactics:
     gray_crowded: true       # 灰色帯を重なり（crowded）の候補にも使う
     face_inner: 0.38         # recall4：0.42→0.38（外周のチーム色の輪のにじみを顔の照合に入れない）
     bg_mode: subtract        # subtract | flag
-    cand_nms: 0.8
+    cand_nms: 0.55           # tracking-detector-r1：0.8→0.55（密集アイコンの候補分離。thr=0.58 と併用で any 92.4→96.0%）
     cand_per_color: 16
     face_search: true
     fs_point: 0.0            # recall4：face_search の要る点を thr+0.06 → thr に下げ、代わりに差を margin+0.06 に上げる
