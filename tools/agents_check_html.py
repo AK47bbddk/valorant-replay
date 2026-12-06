@@ -232,6 +232,7 @@ kbd{background:#444;border-radius:3px;padding:0 3px;font-size:11px}
  <button id="nextAll">次の未判定へ（<kbd>N</kbd>）</button>
  <label><input type="checkbox" id="autoNext"> ○×を付けたら次の未判定へ進む</label>
  <label><input type="checkbox" id="showRej" checked> 棄却も表示</label>
+ <label><input type="checkbox" id="showLowInterp"> 低スコア (&lt;0.62) / 補間点 (interp) も表示</label> <span id="lowInterpInfo" class="small"></span>
  <label><input type="checkbox" id="showLab"> 以前のラベル（11/12 の手付け）を重ねる</label>
  <label>棄却の確信度 ≥ <select id="rejMin"><option value="0" selected>0（全部）</option><option>0.3</option><option>0.4</option><option>0.5</option></select></label>
  <label>倍率 <select id="zoom"><option>1.5</option><option selected>2</option><option>2.5</option><option>3</option></select></label>
@@ -270,7 +271,13 @@ const tn = t => t ? (D.team_names[t] || ("T" + t)) : "-";
 const f2 = v => (v === undefined || v === null) ? "" : (+v).toFixed(2);
 const icon = (a, s) => D.icons[a] ? `<img src="${D.icons[a]}" style="width:${s}px;height:${s}px;vertical-align:middle;border-radius:50%">` : "";
 const opt = id => document.getElementById(id);
-const vis = p => p.kept || (opt("showRej").checked && (p.score||0) >= +opt("rejMin").value);
+const isLowOrInterp = p => (p.score != null && Number.isFinite(+p.score) && +p.score < 0.62) || p.src === "interp" || p.source === "interp" || Boolean(p.interp_kind || (p.extra && p.extra.interp_kind) || ["interp","overlap_interp","snap_low","overlap_snap"].includes(p.temporal));
+const vis = p => (p.kept && (opt("showLowInterp").checked || !isLowOrInterp(p))) || (!p.kept && opt("showRej").checked && (p.score||0) >= +opt("rejMin").value);
+function updateLowInterpInfo(){
+  const n = D.frames.reduce((a, fr) => a + fr.pts.filter(p => p.kept && isLowOrInterp(p)).length, 0);
+  const el = opt("lowInterpInfo");
+  if (el) el.textContent = opt("showLowInterp").checked ? `(低スコア/補間 ${n} 件を表示中)` : `(低スコア/補間 ${n} 件を非表示)`;
+}
 function summary(){
   const s = D.stat, r = ["filled","flat","margin","thr","cap"].map(k => `${k} ${s["rej_"+k]||0}`).join(" / ");
   document.getElementById("sum").innerHTML =
@@ -404,6 +411,7 @@ document.addEventListener("keydown", e => {
 });
 function render(){
   closePop();
+  updateLowInterpInfo();
   const z = +opt("zoom").value, showLab = opt("showLab").checked;
   const openTbl = new Set(ctxs.filter(c => c.details && c.details.open).map(c => c.fr.file));
   ctxs.length = 0;
@@ -605,7 +613,7 @@ document.getElementById("impFile").onchange = async e => {
 };
 document.getElementById("nextAll").onclick = e => { e.stopPropagation(); gotoNext(); };
 document.addEventListener("click", e => { if (!e.target.closest(".pop")) closePop(); });
-["showRej","showLab","zoom","rejMin"].forEach(id => document.getElementById(id).onchange = render);
+["showRej","showLowInterp","showLab","zoom","rejMin"].forEach(id => document.getElementById(id).onchange = render);
 summary(); render();
 </script></body></html>
 """
@@ -667,6 +675,7 @@ kbd{background:#444;border-radius:3px;padding:0 3px;font-size:11px}
  <button id="totalBtn" class="show">全体の集計を見る</button>
  <label>一致とみなす距離 <select id="tol"><option value="0.75">アイコン 0.75 個</option><option value="1" selected>アイコン 1 個</option><option value="1.5">アイコン 1.5 個</option><option value="2">アイコン 2 個</option></select></label>
  <label><input type="checkbox" id="doneOnly"> 集計は「完了」にしたフレームだけ</label>
+ <label><input type="checkbox" id="showLowInterp"> 低スコア (&lt;0.62) / 補間点 (interp) も表示</label> <span id="lowInterpInfo" class="small"></span>
  <label>倍率 <select id="zoom"><option>1.5</option><option selected>2</option><option>2.5</option><option>3</option></select></label>
  <button id="expLiteCopy">配置だけコピー（軽い）</button>
  <button id="expLiteDl">配置だけ保存（軽い）</button>
@@ -690,6 +699,12 @@ const ESC = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"};
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ESC[c]);
 const r4 = v => Math.round(v*10000)/10000;
 const opt = id => document.getElementById(id);
+const isLowOrInterp = p => (p.score != null && Number.isFinite(+p.score) && +p.score < 0.62) || p.src === "interp" || p.source === "interp" || Boolean(p.interp_kind || (p.extra && p.extra.interp_kind) || ["interp","overlap_interp","snap_low","overlap_snap"].includes(p.temporal));
+function updateLowInterpInfo(){
+  const n = D.frames.reduce((a, fr) => a + fr.pts.filter(p => p.kept && isLowOrInterp(p)).length, 0);
+  const el = opt("lowInterpInfo");
+  if (el) el.textContent = opt("showLowInterp").checked ? `(低スコア/補間 ${n} 件を表示中)` : `(低スコア/補間 ${n} 件を非表示)`;
+}
 const TCOL = {1: "#7cc4ff", 2: "#ffb070"};
 const KCOL = {match: "#3f3", miss: "#ffe600", fp: "#f55", swap: "#e070ff"};
 let seq = Date.now(), hist = [];
@@ -705,7 +720,7 @@ function closePop(){ document.querySelectorAll(".pop").forEach(e => e.remove());
 // 2) 残りどうしで距離 ≤ tol を近い順に組む → 取り違え（エージェント違い・チーム違い）
 // 3) 残った配置 → 見落とし（近くの棄却候補があれば添える）、残った採用点 → 誤検出候補
 function match(fr){
-  const P = places(fr), K = fr.pts.filter(p => p.kept), Rj = fr.pts.filter(p => !p.kept);
+  const P = places(fr), K = fr.pts.filter(p => p.kept && (opt("showLowInterp").checked || !isLowOrInterp(p))), Rj = fr.pts.filter(p => !p.kept);
   const unit = G(fr).icon_frac*fr.h, tol = unit*(+opt("tol").value);
   const dist = (a, b) => Math.hypot((a.x-b.x)*fr.w, (a.y-b.y)*fr.h);
   const usedP = new Set(), usedK = new Set(), res = {match: [], swap: [], miss: [], fp: []};
@@ -818,6 +833,7 @@ document.addEventListener("keydown", e => {
 const lbl = (x, y, col, text) => `<text x="${x}" y="${y}" fill="${col}" stroke="#000" stroke-width="3" paint-order="stroke" font-size="11" font-weight="bold" text-anchor="middle">${esc(text)}</text>`;
 function render(){
   closePop();
+  updateLowInterpInfo();
   const z = +opt("zoom").value;
   ctxs.length = 0;
   const root = opt("frames"); root.innerHTML = "";
@@ -934,6 +950,7 @@ function exportData(){
             precision: t.precision, recall: t.recall, precision_pos: t.precision_pos, recall_pos: t.recall_pos}; };
   return {format: "agents_blind_v1", title: D.title, exported_at: new Date().toISOString(),
     tol_icons: +opt("tol").value, summary_target: opt("doneOnly").checked ? "done" : "placed_or_done",
+    show_low_interp: opt("showLowInterp").checked, min_score: 0.62,
     groups: D.groups.map(g => ({label: g.label, team_names: g.team_names, teams: g.teams, params: g.params, icon_frac: g.icon_frac, n_frames: g.n_frames})),
     summary: {all: agg(D.frames), by_group: D.groups.map((g, gi) => ({label: g.label, ...agg(D.frames.filter(f => f.g === gi))}))},
     frames};
@@ -1024,6 +1041,7 @@ document.addEventListener("click", e => { if (!e.target.closest(".pop")) closePo
 opt("zoom").onchange = render;
 opt("tol").onchange = () => { ctxs.forEach(c => { if (S.shown[c.fr.fid]) { c.draw(); c.side(); } }); progress(); };
 opt("doneOnly").onchange = progress;
+opt("showLowInterp").onchange = () => { ctxs.forEach(c => { if (S.shown[c.fr.fid]) { c.draw(); c.side(); } }); progress(); updateLowInterpInfo(); };
 summary(); render();
 </script></body></html>
 """

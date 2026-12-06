@@ -101,6 +101,9 @@ def generate_detections(
     neg_icons: dict[str, np.ndarray] | None = None,
     deaths_by_round: dict[int, dict[tuple[int, str], float]] | None = None,
     force_temporal: bool = False,
+    filter_invalid: bool = False,
+    spawns: dict | None = None,
+    spawn_window: float = 8.0,
 ) -> dict:
     """各ラウンドのミニマップ画像列に対して 1 周目＋2 周目 priors_for 照合を行い、
     拡張 detections.json 形式の辞書を返す。
@@ -129,18 +132,25 @@ def generate_detections(
             found = AG.match(
                 mm, icons, agent_teams, ct, icon_frac=icon_frac,
                 mask=m_use, background=b_use, neg_icons=neg_icons, debug=dbg,
+                elapsed=float(t), spawns=spawns, spawn_window=float(spawn_window),
                 **am, **kw,
             )
             found = AG.drop_dead(found, t, deaths_n, tk["death_grace"])
             return found, dbg
 
         times = [float(t) for t, _ in items]
-        pass1 = [run_one(mm, float(t)) for t, mm in items]
+        valids = [TT.is_valid_minimap_frame(mm, mask) for _, mm in items]
+        pass1 = [
+            ([], []) if (filter_invalid and not v) else run_one(mm, float(t))
+            for (t, mm), v in zip(items, valids)
+        ]
         results = [f for f, _ in pass1]
         debugs = [d for _, d in pass1]
 
         if tp is not None and len(items) > 1:
             def rematch_cb(k: int, pr: list[dict]) -> list[dict]:
+                if filter_invalid and not valids[k]:
+                    return []
                 f2, d2 = run_one(items[k][1], times[k], prior=pr)
                 debugs[k] = d2
                 return f2
@@ -150,10 +160,11 @@ def generate_detections(
                 window=tp["window"], strong=tp["strong"],
             )
 
-        for t, found, dbg in zip(times, results, debugs):
+        for t, found, dbg, v in zip(times, results, debugs, valids):
             out_frames.append({
                 "round": int(rnum),
                 "t": round(t, 2),
+                "valid": bool(v),
                 "found": _enrich_found(found),
                 "unassigned": _compact_unassigned(dbg),
             })
@@ -187,8 +198,10 @@ def main() -> None:
     ap.add_argument("report", help="report.json のパス")
     ap.add_argument("--out", required=True, help="出力先 detections.json")
     ap.add_argument("--background", help="background.png のパス")
+    ap.add_argument("--map-icon", help="公式マップ画像（RGBA PNG）のパス")
     ap.add_argument("--config", default=str(ROOT / "config" / "default.yaml"))
     ap.add_argument("--temporal", action="store_true", help="config で false でも 2 周目照合を有効化する")
+    ap.add_argument("--filter-invalid", action="store_true", help="無効ミニマップフレームの照合をスキップする")
     ap.add_argument("--icon-frac", type=float, default=TT.ICON_FRAC)
     a = ap.parse_args()
 
@@ -217,10 +230,30 @@ def main() -> None:
         if rnum not in deaths_by_round:
             deaths_by_round[rnum] = TM_TOOL.context(rep, rnum)["deaths"]
 
+    mask = None
+    shape = bg.shape if bg is not None else next(
+        (v[0][1].shape for v in frames_by_round.values() if v), None
+    )
+    T = (rep.get("tactics") or {}).get("transform")
+    if a.map_icon and T and shape is not None:
+        p_icon = Path(a.map_icon)
+        if p_icon.exists():
+            art = cv2.imdecode(np.fromfile(str(p_icon), np.uint8), cv2.IMREAD_UNCHANGED)
+            if art is not None and art.ndim == 3 and art.shape[2] >= 4:
+                from vreplay import minimap as MM
+                mask = MM.warp_art(art[:, :, 3], T, shape) > 128
+    if mask is None and bg is not None:
+        from vreplay import minimap as MM
+        mask = MM.map_mask(bg)
+
+    placed = (rep.get("tactics") or {}).get("callouts_placed")
+    spawns = TT._spawns_of(placed) or None
+    spawn_window = float((cfg.get("tactics") or {}).get("spawn_window_seconds", 8.0))
     out = generate_detections(
         frames_by_round, agent_teams, _color_team_from_report(rep), icons, cfg,
-        icon_frac=a.icon_frac, background=bg, deaths_by_round=deaths_by_round,
-        force_temporal=a.temporal,
+        icon_frac=a.icon_frac, background=bg, mask=mask, deaths_by_round=deaths_by_round,
+        force_temporal=a.temporal, filter_invalid=a.filter_invalid,
+        spawns=spawns, spawn_window=spawn_window,
     )
     out_path = Path(a.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)

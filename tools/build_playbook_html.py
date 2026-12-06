@@ -129,6 +129,21 @@ def _classify_smoke_tags(smokes: list[dict[str, Any]], callouts: list[dict[str, 
     return sorted(found)
 
 
+def _is_low_or_interp_agent(a: dict[str, Any], *, min_score: float = 0.62) -> bool:
+    """低スコア (< min_score) または補間由来のエージェント情報なら True を返す。"""
+    if (
+        a.get("src") == "interp"
+        or a.get("source") == "interp"
+        or bool(a.get("interp_kind"))
+        or str(a.get("temporal") or "") in ("interp", "overlap_interp", "snap_low", "overlap_snap")
+    ):
+        return True
+    v = a.get("score")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) < float(min_score):
+        return True
+    return False
+
+
 def classify_rounds(
     summary: dict[str, Any],
     report: dict[str, Any] | None = None,
@@ -190,6 +205,7 @@ def classify_rounds(
                     "in_a_main": _is_a_main_zone(x, sup),
                     "in_b": _is_b_zone(x, sup),
                     "t": float(fr.get("t", 0.0)),
+                    **{k: a[k] for k in ("score", "src", "interp_kind", "temporal") if a.get(k) is not None},
                 }
 
         a_agents = [v["agent"] for v in opening_agents.values() if v["macro"] == "A"]
@@ -362,6 +378,7 @@ def classify_rounds(
             "gifs_dir": str(gifs_dir) if gifs_dir else "",
             "raw_gif_file": r.get("raw_gif_file"),
             "gif_file": r.get("gif_file"),
+            "gif_all_file": r.get("gif_all_file"),
             "compare_gif_file": r.get("compare_gif_file"),
             "n_frames": r.get("n_frames"),
         })
@@ -491,11 +508,16 @@ def render_playbook_html(
             for t in tags_list if t in TAG_BY_ID
         ) or "<span class='pill muted'>タグ未該当</span>"
 
-        agent_chips = "".join(
-            f"<span class='chip {'chip-a' if a['macro'] == 'A' else 'chip-b'}'>"
-            f"<b>{html.escape(a['agent'])}</b> {html.escape(a['callout'])}</span>"
-            for a in sorted(r.get("opening_agents") or [], key=lambda x: (0 if x["macro"] == "A" else 1, x["agent"]))
-        )
+        agent_chips_list = []
+        for a in sorted(r.get("opening_agents") or [], key=lambda x: (0 if x["macro"] == "A" else 1, x["agent"])):
+            is_li = _is_low_or_interp_agent(a)
+            li_cls = " low-interp-chip low-interp-hidden" if is_li else ""
+            li_attr = " data-low-interp='1'" if is_li else ""
+            agent_chips_list.append(
+                f"<span class='chip {'chip-a' if a['macro'] == 'A' else 'chip-b'}{li_cls}'{li_attr}>"
+                f"<b>{html.escape(a['agent'])}</b> {html.escape(a['callout'])}</span>"
+            )
+        agent_chips = "".join(agent_chips_list)
         smk_txt = (
             f"初回スモーク: t={r['first_smoke']['t']:.0f}s ({r['first_smoke']['callout']})"
             if r.get("first_smoke") else "初回スモーク: 検出なし"
@@ -508,19 +530,35 @@ def render_playbook_html(
             u0 = _gif_frame_data_uri(p_ann, 0)
             mid_idx = max(2, int((r.get("n_frames") or 6) // 3))
             u_mid = _gif_frame_data_uri(p_ann, mid_idx)
+            u0_attrs = ""
+            u_mid_attrs = ""
+            if r.get("gif_all_file"):
+                p_all = gdir / str(r["gif_all_file"])
+                if p_all.exists():
+                    u0_all = _gif_frame_data_uri(p_all, 0)
+                    u_mid_all = _gif_frame_data_uri(p_all, mid_idx)
+                    if u0_all:
+                        u0_attrs = f" class='ann-gif' data-default-src='{u0}' data-all-src='{u0_all}'"
+                    if u_mid_all:
+                        u_mid_attrs = f" class='ann-gif' data-default-src='{u_mid}' data-all-src='{u_mid_all}'"
             if u0 and u_mid:
                 media_html = (
                     "<div class='media-pair'>"
-                    f"<div><div class='cap'>初動 (t=0s)</div><img src='{u0}' loading='lazy'></div>"
-                    f"<div><div class='cap'>中盤展開 (#{mid_idx:02d})</div><img src='{u_mid}' loading='lazy'></div>"
+                    f"<div><div class='cap'>初動 (t=0s)</div><img src='{u0}'{u0_attrs} loading='lazy'></div>"
+                    f"<div><div class='cap'>中盤展開 (#{mid_idx:02d})</div><img src='{u_mid}'{u_mid_attrs} loading='lazy'></div>"
                     "</div>"
                 )
         elif r.get("raw_gif_file") and r.get("gif_file"):
             prefix = f"{r['match_id']}/" if data.get("matches_count", 1) > 1 else ""
+            def_src = html.escape(prefix + str(r["gif_file"]))
+            ann_attrs = f"src='{def_src}'"
+            if r.get("gif_all_file"):
+                all_src = html.escape(prefix + str(r["gif_all_file"]))
+                ann_attrs = f"class='ann-gif' src='{def_src}' data-default-src='{def_src}' data-all-src='{all_src}'"
             media_html = (
                 "<div class='media-pair'>"
                 f"<div><div class='cap'>未解析 (Raw)</div><img src='{html.escape(prefix + str(r['raw_gif_file']))}' loading='lazy'></div>"
-                f"<div><div class='cap'>解析あり (Annotated)</div><img src='{html.escape(prefix + str(r['gif_file']))}' loading='lazy'></div>"
+                f"<div><div class='cap'>解析あり (Annotated)</div><img {ann_attrs} loading='lazy'></div>"
                 "</div>"
             )
 
@@ -593,6 +631,7 @@ def render_playbook_html(
   .small {{ font-size:11.5px; }}
   .muted {{ color:var(--muted); }}
   .hidden {{ display:none !important; }}
+  .low-interp-hidden {{ display:none !important; }}
 </style>
 </head>
 <body>
@@ -629,7 +668,10 @@ def render_playbook_html(
 
   <div class="stats-bar">
     <div id="live-stats">表示中: <b>{total} / {total} ラウンド</b></div>
-    <button class="reset-btn" id="reset-all">条件をすべてクリア</button>
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+      <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer"><input type="checkbox" id="toggleLowInterp"> 低スコア (&lt;0.62) / 補間点 (interp) も表示</label>
+      <button class="reset-btn" id="reset-all">条件をすべてクリア</button>
+    </div>
   </div>
 
   <section class="rgrid">{''.join(round_cards)}</section>
@@ -697,15 +739,29 @@ def render_playbook_html(
     b.classList.toggle('active', selTags.has(t));
     update();
   }}));
+  const tglLowInterp = document.getElementById('toggleLowInterp');
+  function applyLowInterp() {{
+    const showAll = Boolean(tglLowInterp && tglLowInterp.checked);
+    document.querySelectorAll('.low-interp-chip').forEach(el => el.classList.toggle('low-interp-hidden', !showAll));
+    document.querySelectorAll('img.ann-gif').forEach(im => {{
+      const nxt = showAll ? im.dataset.allSrc : im.dataset.defaultSrc;
+      if (nxt) im.src = nxt;
+    }});
+  }}
+  if (tglLowInterp) tglLowInterp.addEventListener('change', applyLowInterp);
+
   document.getElementById('reset-all').addEventListener('click', () => {{
     selMatch = 'all'; selMode = 'AND'; selRes = 'all'; selBuy = 'all'; selTags.clear();
+    if (tglLowInterp) tglLowInterp.checked = false;
     document.querySelectorAll('.tbtn').forEach(x => x.classList.remove('active'));
     document.querySelectorAll('.mbtn').forEach(x => x.classList.toggle('active', x.dataset.match === 'all'));
     document.querySelectorAll('[data-mode]').forEach(x => x.classList.toggle('active', x.dataset.mode === 'AND'));
     document.querySelectorAll('[data-resf]').forEach(x => x.classList.toggle('active', x.dataset.resf === 'all'));
     document.querySelectorAll('[data-buyf]').forEach(x => x.classList.toggle('active', x.dataset.buyf === 'all'));
+    applyLowInterp();
     update();
   }});
+  applyLowInterp();
   update();
 }})();
 </script>
