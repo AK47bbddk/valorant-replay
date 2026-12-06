@@ -351,9 +351,15 @@ def _build_round(mod, frames: list, ctx: dict, scale: float, icon_frac: float | 
         by_u.setdefault((u["team"], u["agent"]), []).append(float(u["e"]))
     if by_u:
         kw["ults"] = by_u
+    sig_params = inspect.signature(mod.build).parameters
+    for k_tk, v_tk in tk.items():
+        if k_tk in sig_params and k_tk not in kw:
+            kw[k_tk] = v_tk
     if new_flags is not None:
-        kw.update(new_flags)
-        if "spawn_window" in inspect.signature(mod.build).parameters:
+        for k_nf, v_nf in new_flags.items():
+            if k_nf in sig_params or k_nf in kw:
+                kw[k_nf] = v_nf
+        if "spawn_window" in sig_params:
             kw.setdefault("spawn_window", 8.0)
         else:
             kw.pop("spawn_window", None)

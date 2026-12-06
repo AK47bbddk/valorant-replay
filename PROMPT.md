@@ -350,7 +350,7 @@ vreplay playbook --sync --team G2 --map Split
 考え方の元はコーチの Obsidian（Valo-wiki：戦術のじゃんけん構造・ターン・チョークポイントの守り方・エリア評価・1-X の陣形）。
 
 - **追跡（`vreplay/track.py`）**：ミニマップのアイコン照合を 6 つの節目だけでなく開始から `tactics.track_every`（既定 5）秒ごとに行い、
-  エージェントごとに「走る（`track.RUN`。Omen/Yoru/Chamber は 1.0、ダッシュ持ちは倍率あり）」と「跳ぶ（`track.JUMP` の規則・コスト C・1 ラウンド 2 回まで、`tactics.jump` で上書き可）」の 2 種の遷移で、似ている度合いの合計が最大の鎖（動的計画法）を選び、5 秒ごとに補間する（12 秒より空いた区間は補間しない）。
+  エージェントごとに「走る（`track.RUN`。Omen/Yoru/Chamber は 1.0、ダッシュ持ちは倍率あり）」と「跳ぶ（`track.JUMP` の規則・コスト C・1 ラウンド 2 回まで、`tactics.jump` で上書き可）」の 2 種の遷移で、似ている度合いの合計が最大の鎖（動的計画法）を選び、5 秒ごとに補間する（`tactics.track.interp_max_gap` 既定 8.0 秒、コード未指定時 `track.MAX_GAP=12.0` より空いた区間は補間しない）。
   重なり（`overlap` / `tier=gray` / 味方近接）は −0.10 ずつ割り引き、同時刻の候補どうしはつながない。採用した跳躍の着地は src を `"tp"` とし `rt["tracks_jumps"]` に記録する。
   格子に並べるときは、鎖の隣の 2 点がその間隔で「走って」届かない跳躍の区間は直線で滑らせず、
   前の点の位置のまま次の点の時刻で切り替える。並べたあと、前後の点は走って届く距離なのにその点だけが前後の両方から走れる距離の 2 倍以上
@@ -358,7 +358,7 @@ vreplay playbook --sync --team G2 --map Split
   **壁（`vreplay/walls.py`、`tactics.track_walls` 既定 true）**：公式のマップ画像で位置合わせできたときは、その床のマスク（放送のミニマップに写したもの）を
   壁の形にする。「走る」遷移は直線が壁に塞がれる（床から出てまた床に戻る）ときだけ床の上を回り込む道のり（2 px の粗い格子の八角形の距離）で
   届くかを判定し、「跳ぶ」遷移（テレポート・ウルト）は従来どおり直線（壁越えは正規の動き）。補間は床の上のぴんと張った道に沿わせ、
-  道が無い・道のりが走って届かないときは前の点のまま。鎖の点に寄せるのは 0.5 秒以内（壁なしは 1 秒）。外れ値の置き換えも道の中ほど。
+  道が無い・道のりが走って届かないときは前の点のまま（`drop_unfixable_interp: true` 既定時は保持せず不明扱い）。鎖の点に寄せるのは 0.5 秒以内（壁なしは 1 秒）。外れ値の置き換えも道の中ほど。
   放送の色から作った床（公式画像で合わなかったとき）は穴・島があるので使わない。
   `pipeline.py` はキルとウルトの確定後に `tactics.analyze_video` を呼び、ラウンド入力に `deaths`（`[{"team", "agent", "t"}]`）と `ults`（`[{"team", "agent", "t"}]`、ラウンド内の秒）を渡す。死んだ時刻以降の検出は鎖に入れず軌跡もそこで切り、ウルトの使用時刻は Omen の全域跳躍の窓 `[T−1, T+10]` に使う。
   **track_fix4**：死亡時刻はキルフィード（`rounds.kills`）由来の `deaths` だけを使う（HUD の生存人数は照合の上限の代わりとしてだけ）。
@@ -370,6 +370,7 @@ vreplay playbook --sync --team G2 --map Split
   孤立の判定（1 点・`lone_span` のクラスタの連結・`lone_points`）には、`track.build` の中で実効値 `track.effective_lone_gap`
   ＝ max(`lone_gap`, 格子の間隔 `every`（本番は `tactics.track_every`、未指定なら 5 秒）+ 1 秒）を使う（4 秒は約 1 秒格子の前提なので、
   5 秒格子では 6 秒に底上げして通常の格子の間隔を孤立とみない。config の値は変えない）。
+  **accuracy-stage1-r1**：`tactics.track.backfill_start` の既定値を `false` に変更（根拠のない開幕スポーン重心合成点を停止。最初の実点より前は `pre_hold` 既定 1.0 秒のみ保持し、それ以前は不明 `ungrounded_start` として扱う）。また補間不確実性ゲート（`drop_unfixable_interp: true`、`interp_max_gap: 8.0`、`interp_max_dist: 0.30`、`interp_max_detour: 1.8`、`max_hold: 2.0`、`pre_hold: 1.0`）で到達不能・壁越え不可・長期保持の区間を点ではなく不明（`rt["tracks_unknown_reasons"]`）として記録し、空間支持付き孤立判定（`lone_spatial_gap: 10.0`、`lone_spatial_dist: 0.15`）、能力跳躍の走り補正（`ability_jump_run_pad: true` + `tactics.jump` の Yoru/Omen/Chamber 上書き）、2 周目照合ガード（`mpass2_min_score: 0.62`、`mpass2_reject_worse: true`）を既定有効にした（`tactics.agent_temporal.enabled` は既定 `false` を維持）。
   `tactics.match_dump`（既定 0。1 で有効）なら、追跡に使ったフレームごとの照合結果（ring・margin・overlap・元の縁の色 `rim`＝warm/cool/yellow を含むそのまま）を
   `_tactics/agents_dump/match_dump.json`（`{"frames": [{"round", "t", "found"}]}`）に書き出す。
   軌跡の「あり得なさ」の指標（不可能な移動・往復・ジグザグ・道のりの上限・重複・ミラーの跳躍・開始時の陣地違反＝`area_ranks` 基準・接敵前の越境・死亡後の点・

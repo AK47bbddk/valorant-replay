@@ -116,7 +116,32 @@ tactics:
     early_enemy_sec: 15.0    # 開幕この秒数以内にウルト記録無しで自陣より敵側スポーンに著しく近い弱い検出は落とす
     rescue_missing: true     # 主ループで軌跡が得られなかった選手を緩和条件で救済する
     anchor_teams: true       # 両チーム同名エージェントが開幕 5 秒で逆側スポーン重心なら所属を入れ替える
-    backfill_start: true     # 最初の実点より前の格子時刻（0..t_first）を自陣スポーンから補完する
+    backfill_start: false    # accuracy-stage1-r1：true→false（根拠のないスポーン重心合成点を停止。backfill Ghost 53/54→0/0）
+    drop_unfixable_interp: true   # 到達不能・壁越え不可の補間区間を保持せず不明（unknown_reasons）にする
+    interp_max_gap: 8.0      # 補間を許す最大ギャップ（秒）
+    interp_max_dist: 0.30    # 補間を許す最大移動距離（scale 比）
+    interp_max_detour: 1.8   # 壁沿い経路の最大迂回倍率（plen / 直線距離）
+    interp_max_turn_deg: null  # 急角度ターン補間の除外閾値（度。null で切。115/130 は Recall 減のため不採用）
+    max_hold: 2.0            # 鎖の端の保持秒数上限（従来 3.0）
+    pre_hold: 1.0            # 最初の実点より前の保持秒数上限
+    lone_spatial_gap: 10.0   # 時間孤立点でも強アンカーと空間整合（この秒数以内かつ lone_spatial_dist*scale 以内）なら残す
+    lone_spatial_dist: 0.15  # 空間支持付き孤立判定の最大距離（scale 比）
+    ability_jump_run_pad: true  # 能力跳躍ルール（dt > 1s）の距離上限に走り移動ぶんを許容
+  jump:                      # accuracy-stage1-r1：Yoru/Omen/Chamber 規則上書き（ability_jump_run_pad併用で dev130 CL-R +0.27pt, CL-P +0.20pt）
+    Yoru:
+      gatecrash:
+        max_scale: 1.0
+        cost: 0.9
+        persist: 2
+        high_score_persist1: 0.72
+    Omen:
+      short:
+        max_m: 17.0
+        cost: 0.85
+    Chamber:
+      rendezvous:
+        max_scale: 0.35
+        cost: 0.85
   # エージェントの照合の厳しさ。数字は tools/agents_eval.py で実データを数えてから直す
   agent_match:
     thr: 0.58                # tracking-detector-r1：0.62→0.58（Neon 等の thr 落ち救済。excess 微増・dup_ta=0 を確認済み）
@@ -150,17 +175,25 @@ tactics:
                              # 点の高い方だけ残す（別エージェント同士の近接は対象外。null で切）
     neg_diff: 0.20           # track_fix5 / tracking-detector-r2（0.15→0.20）：設置物等の負テンプレート（vreplay/neg_icons/*.png）のスコアが
                              # 顔の score + neg_diff 以上なら設置物として落とす（null で切）
+    mpass2_min_score: 0.62   # accuracy-stage1-r1：2周目無競合スコア下限（0.62+reject_worse で dev130 Track CL-P 86.35%→87.01%・H43不変）
+    mpass2_reject_worse: true  # margin_exclusive 2周目で除外候補より劣る割当を拒否
   # 時系列の照合前の統合（recall4 第4手）：同じラウンドの前後 window 秒で点が strong 以上の検出を prior にし、
   # 近くの候補の点に bonus を足して照合し直す（search なら見失った位置の周りを thr−relax で探し直す）。
   # 照合をもう 1 回やるので、prior のあるフレームの照合時間が約 2 倍。評価の結果は PROMPT.md
+  # accuracy-stage1-r1：5_combB(mp2+下表設定)で dev130 Raw CL-R 66.02%→69.19%/CL-P 84.55%→85.34%、
+  # Track CL-R 79.58%→80.72%・CL-P 81.44%→86.84%・H43劣化なしを確認（既定 enabled=false は維持）
   agent_temporal:
     enabled: false
-    window: 2.5
+    window: 3.0
     strong: 0.66
-    bonus: 0.05
-    relax: 0.04
+    bonus: 0.06
+    relax: 0.05
     max_move: 0.08
     search: true
+    overlap_margin: 0.15
+    speed_scale: true
+    min_sep: 0.45
+    fs_margin: 0.06
   # 確かめ用：1 マップにつき何枚のミニマップを _tactics/agents_dump/ に書き出すか（0 で書き出さない）
   agents_dump: 0
   # 確かめ用：追跡に使ったフレームごとの照合結果（ring・margin・overlap・rim）を _tactics/agents_dump/match_dump.json に（1 で有効）

@@ -42,17 +42,7 @@ def _temporal_params(cfg: dict, force_temporal: bool = False) -> dict | None:
     tp = TT._agent_temporal(cfg)
     if tp is not None or not force_temporal:
         return tp
-    raw = (cfg.get("tactics") or {}).get("agent_temporal") or {}
-    return {
-        "window": float(raw.get("window", 2.5)),
-        "strong": float(raw.get("strong", 0.66)),
-        "match": {
-            "prior_bonus": float(raw.get("bonus", 0.08)),
-            "prior_move": float(raw.get("max_move", 0.08)),
-            "prior_relax": float(raw.get("relax", 0.06)),
-            "prior_search": bool(raw.get("search", True)),
-        },
-    }
+    return TT._build_temporal_params((cfg.get("tactics") or {}).get("agent_temporal") or {})
 
 
 def _enrich_found(found: list[dict]) -> list[dict]:
@@ -158,6 +148,7 @@ def generate_detections(
             results = AG.rematch_with_priors(
                 times, results, rematch_cb,
                 window=tp["window"], strong=tp["strong"],
+                overlap_margin=tp.get("overlap_margin"),
             )
 
         for t, found, dbg, v in zip(times, results, debugs, valids):
