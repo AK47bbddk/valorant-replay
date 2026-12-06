@@ -113,12 +113,14 @@ def _unique(dets, min_score: float) -> list:
 class _Ctx:
     """best_chain の跳躍の判定に使う材料（検出・走る上限・規則・ウルトの時刻・相手の同名エージェント）。"""
 
-    def __init__(self, ds, scale, aspect, v, sl, rules, ults, rivals, walls=None):
+    def __init__(self, ds, scale, aspect, v, sl, rules, ults, rivals, walls=None,
+                 ability_jump_run_pad: bool = False):
         self.ds, self.scale, self.aspect, self.v, self.sl = ds, scale, aspect, v, sl
         self.rules = rules or {}
         self.ults = sorted(float(u) for u in ults or [])
         self.rivals = [(float(r[0]), float(r[1]), float(r[2])) for r in rivals or []]
         self.walls = walls
+        self.ability_jump_run_pad = bool(ability_jump_run_pad)
         n = len(ds)
         self.persist = [1] * n               # その点から、走って届く次の点が何個続くか（その点を含む）
         for i in range(n - 2, -1, -1):
@@ -138,11 +140,12 @@ class _Ctx:
             return True
         return self.walls.geo(self.ds[j][1:3], self.ds[i][1:3], d) <= lim
 
-    def limit(self, rule: dict) -> float:
+    def limit(self, rule: dict, dt: float = 0.0) -> float:
+        pad = self.v * max(0.0, dt - 1.0) if (self.ability_jump_run_pad and dt > 1.0) else 0.0
         if "max_m" in rule:
-            return float(rule["max_m"]) * M_PER_SCALE * self.scale + self.sl
+            return float(rule["max_m"]) * M_PER_SCALE * self.scale + self.sl + pad
         if "max_scale" in rule:
-            return float(rule["max_scale"]) * self.scale + self.sl
+            return float(rule["max_scale"]) * self.scale + self.sl + pad
         return math.inf
 
     def windows(self, tj: float, ti: float) -> list[int]:
@@ -182,11 +185,12 @@ def _ult_option(ctx: _Ctx, j: int, i: int, meta: dict):
     return None
 
 
-def _rendezvous_option(ctx: _Ctx, i: int, d: float, meta: dict):
+def _rendezvous_option(ctx: _Ctx, j: int, i: int, d: float, meta: dict):
     """Chamber：射程内・前の跳躍から cooldown 秒以上。前に着地した点への再着地は安く、新しい点は 2 回目以降高く。"""
     r = ctx.rules.get("rendezvous")
     ti = ctx.ds[i][0]
-    if not r or d > ctx.limit(r):
+    dt = ti - ctx.ds[j][0]
+    if not r or d > ctx.limit(r, dt):
         return None
     last = meta.get("last_jump")
     if last is not None and ti - last < float(r.get("cooldown", 20.0)):
@@ -205,20 +209,27 @@ def _options(ctx: _Ctx, j: int, i: int, d: float, meta: dict, path_back) -> list
     """j → i（走って届かない）の跳躍の候補 [(種類, コスト, ウルトの窓か, 新しい meta)]。
     meta は鎖のこれまでの跳躍の記録、path_back(t) は鎖の j から t までさかのぼった点の番号。"""
     rules, out = ctx.rules, []
+    dt = ctx.ds[i][0] - ctx.ds[j][0]
     ult = _ult_option(ctx, j, i, meta)
     if ult:
         out.append(ult)
     r = rules.get("short")
-    is_short = r is not None and d <= ctx.limit(r)
+    is_short = r is not None and d <= ctx.limit(r, dt)
     if is_short:
         out.append(("short", float(r.get("cost", 1.0)), False, meta))
     r = rules.get("unconfirmed")
     if r and not is_short and not ctx.windows(ctx.ds[j][0], ctx.ds[i][0]) and ctx.unconfirmed_ok(j, i, r):
         out.append(("unconfirmed", float(r.get("cost", 1.5)), False, meta))
     r = rules.get("gatecrash")
-    if r and d <= ctx.limit(r) and ctx.persist[i] >= int(r.get("persist", 2)):
-        out.append(("gatecrash", float(r.get("cost", 1.0)), False, meta))
-    rv = _rendezvous_option(ctx, i, d, meta)
+    if r and d <= ctx.limit(r, dt):
+        need_p = int(r.get("persist", 2))
+        hi_p1 = r.get("high_score_persist1")
+        ti = ctx.ds[i][0]
+        no_rival = not any(ti - 3.0 <= rv[0] <= ti and _dist(rv[1:3], ctx.ds[i][1:3], ctx.aspect) < 0.08 for rv in ctx.rivals)
+        p_ok = ctx.persist[i] >= need_p or (hi_p1 is not None and ctx.ds[i][3] >= float(hi_p1) and no_rival)
+        if p_ok:
+            out.append(("gatecrash", float(r.get("cost", 1.0)), False, meta))
+    rv = _rendezvous_option(ctx, j, i, d, meta)
     if rv:
         out.append(rv)
     r = rules.get("waylay")
@@ -279,7 +290,8 @@ def _dp(ctx: _Ctx) -> dict:
 def chain_and_jumps(dets: list, scale: float, agent: str | None = None, aspect: float = 1.0,
                     speed: float = SPEED, slack: float = SLACK, min_score: float = 0.58, rules: dict | None = None,
                     ults: list[float] | None = None, rivals: list | None = None,
-                    walls=None) -> tuple[list, list[dict]]:
+                    walls=None,
+                    ability_jump_run_pad: bool = False) -> tuple[list, list[dict]]:
     """dets: [(t, x, y, score[, 割り引き])]（時刻順でなくてもよい）。返り値 (鎖 [(t, x, y, score)], 跳躍の一覧)。
 
     遷移は 2 種類：走る（距離 ≤ RUN×SPEED×scale×dt + SLACK×scale。コストは空きの割引だけ。walls があれば
@@ -294,7 +306,7 @@ def chain_and_jumps(dets: list, scale: float, agent: str | None = None, aspect: 
     if rules is None:
         rules = JUMP.get(agent or "", {})
     ctx = _Ctx(ds, scale, aspect, speed * scale * RUN.get(agent or "", 1.0), slack * scale, rules, ults, rivals,
-               walls)
+               walls, ability_jump_run_pad=ability_jump_run_pad)
     best = _dp(ctx)
     s = max(best, key=lambda q: best[q][0])
     out, jumps = [], []
@@ -323,17 +335,26 @@ def best_chain(dets: list, scale: float, agent: str | None = None, aspect: float
 def resample(chain: list[tuple[float, float, float, float]], times: list[float], max_gap: float = 12.0,
              hold: float = 3.0, reach=None, aspect: float = 1.0, tp_times=None, walls=None,
              lone_times=None, lone_hold: float | None = None,
-             kinds: dict | None = None
+             kinds: dict | None = None,
+             pre_hold: float | None = None,
+             drop_unfixable: bool = False,
+             interp_max_dist: float | None = None,
+             interp_max_detour: float | None = None,
+             interp_max_turn_deg: float | None = None,
+             scale: float | None = None,
+             unknown: dict | None = None,
              ) -> list[tuple[float, float, float, float, str]]:
     """鎖を times の時刻に並べ直す。[(t, x, y, conf, "det"|"interp"|"tp")]。
     鎖の点から 1 秒以内の時刻はその点（det）、点と点のあいだ（max_gap 秒以内）は直線で補間（interp）、
-    最初の点の前・最後の点の後は hold 秒までそのまま。
+    最初の点の前・最後の点の後は hold 秒までそのまま（pre_hold 指定時は最初の点の前を min(hold, pre_hold)）。
     reach（dt → 走って届く距離）を渡すと、隣の 2 点がその dt で走って届かない区間（跳躍）は直線で滑らせず、
-    前の点の位置のまま（interp）にして、次の点の時刻で切り替える。
+    前の点の位置のまま（interp）にして、次の点の時刻で切り替える（drop_unfixable=True なら点を出さず不明にする）。
     tp_times（採用した跳躍の着地の時刻）の点は src を "tp" にする。着地より 0.5 秒以上前の時刻は、着地の点ではなく
     跳ぶ前の位置のまま。
     walls（壁の形）を渡すと、直線が壁に塞がれる区間は床の上の道（walls.path）に沿って補間し、道が無いか
-    道のりが走って届かない（reach）ときは前の点の位置のまま（壁を滑って越える見た目にしない）。
+    道のりが走って届かない（reach）ときは前の点の位置のまま（drop_unfixable=True なら不明にする）。
+    interp_max_dist / interp_max_detour / interp_max_turn_deg で不確実性の高い補間区間を不明に落とせる。
+    unknown に dict を渡すと、点を出さなかった時刻の理由を記録する。
     また鎖の点に寄せるのは 0.5 秒以内だけにする（1 秒寄せると、回り込みに数秒かかる区間が 1 歩で壁を越える）。
     lone_times（孤立した点の時刻。lone_points）と lone_hold を渡すと、その点は前後の点との補間（滑り）の端にせず、
     lone_hold 秒までだけその場に保持する（相手側の普通の点は、鎖の端と同じく hold 秒まで保持）。"""
@@ -344,6 +365,11 @@ def resample(chain: list[tuple[float, float, float, float]], times: list[float],
 
     def hold_of(d) -> float:
         return float(lone_hold) if round(d[0], 3) in lones else hold
+
+    def pre_hold_of(d) -> float:
+        h = hold_of(d)
+        return h if pre_hold is None else min(h, float(pre_hold))
+
     snap = 1.0 if walls is None else 0.5
     paths: dict = {}
     out = []
@@ -372,55 +398,116 @@ def resample(chain: list[tuple[float, float, float, float]], times: list[float],
                 out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
                 if kinds is not None:
                     kinds[t] = "hold"
+            elif unknown is not None:
+                unknown[t] = "hold_exceeded"
             continue
         if before and after:
             a, b = before[-1], after[0]
-            if b[0] - a[0] <= max_gap:
-                conf = round(min(a[3], b[3]) * 0.8, 2)
-                if reach is not None and _dist(a[1:3], b[1:3], aspect) > reach(b[0] - a[0]):
+            dt = b[0] - a[0]
+            if dt > max_gap:
+                if unknown is not None:
+                    unknown[t] = "long_gap"
+                continue
+            conf = round(min(a[3], b[3]) * 0.8, 2)
+            d_str = _dist(a[1:3], b[1:3], aspect)
+            if reach is not None and d_str > reach(dt):
+                if drop_unfixable:
+                    if unknown is not None:
+                        unknown[t] = "unreachable_gap"
+                    continue
+                out.append((t, a[1], a[2], conf, "interp"))
+                if kinds is not None:
+                    kinds[t] = "interp_between"
+                continue
+            w = (t - a[0]) / max(1e-6, dt)
+            if walls is None:
+                pl = None
+                plen = d_str
+            else:
+                if (a[0], b[0]) not in paths:
+                    paths[(a[0], b[0])] = _floor_path(walls, a, b, reach, aspect)
+                pl = paths[(a[0], b[0])]
+                if pl is None:
+                    if drop_unfixable:
+                        if unknown is not None:
+                            unknown[t] = "wall_blocked"
+                        continue
                     out.append((t, a[1], a[2], conf, "interp"))
                     if kinds is not None:
                         kinds[t] = "interp_between"
                     continue
-                w = (t - a[0]) / max(1e-6, b[0] - a[0])
-                if walls is None:
-                    out.append((t, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w, conf, "interp"))
-                    if kinds is not None:
-                        kinds[t] = "interp_between"
+                plen = _polylen(pl, aspect)
+                if (interp_max_detour is not None and walls.blocked(a[1:3], b[1:3])
+                        and d_str > 1e-6 and (plen / d_str) > float(interp_max_detour)):
+                    if unknown is not None:
+                        unknown[t] = "wall_blocked"
                     continue
-                if (a[0], b[0]) not in paths:
-                    paths[(a[0], b[0])] = _floor_path(walls, a, b, reach, aspect)
-                pl = paths[(a[0], b[0])]
-                x, y = (a[1], a[2]) if pl is None else _point_on(pl, w, aspect)
-                out.append((t, x, y, conf, "interp"))
-                if kinds is not None:
-                    kinds[t] = "interp_between"
+            if interp_max_dist is not None and scale is not None and scale > 0 and plen > float(interp_max_dist) * scale:
+                if unknown is not None:
+                    unknown[t] = "wall_blocked" if (walls is not None and walls.blocked(a[1:3], b[1:3])) else "high_displacement"
+                continue
+            if interp_max_turn_deg is not None and (walls is None or not walls.blocked(a[1:3], b[1:3])):
+                if _is_sharp_turn(chain, len(before) - 1, a, b, float(interp_max_turn_deg), aspect, scale):
+                    if unknown is not None:
+                        unknown[t] = "sharp_turn"
+                    continue
+            if walls is None:
+                x, y = a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w
+            else:
+                x, y = _point_on(pl, w, aspect)
+            out.append((t, x, y, conf, "interp"))
+            if kinds is not None:
+                kinds[t] = "interp_between"
             continue
-        if before and t - before[-1][0] <= hold_of(before[-1]):
-            d = before[-1]
-            out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
-            if kinds is not None:
-                kinds[t] = "hold"
-        elif after and after[0][0] - t <= hold_of(after[0]):
-            d = after[0]
-            out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
-            if kinds is not None:
-                kinds[t] = "hold"
+        if before:
+            if t - before[-1][0] <= hold_of(before[-1]):
+                d = before[-1]
+                out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
+                if kinds is not None:
+                    kinds[t] = "hold"
+            elif unknown is not None:
+                unknown[t] = "hold_exceeded"
+        elif after:
+            if after[0][0] - t <= pre_hold_of(after[0]):
+                d = after[0]
+                out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
+                if kinds is not None:
+                    kinds[t] = "hold"
+            elif unknown is not None:
+                unknown[t] = "ungrounded_start"
     return out
 
 
 def drop_lone_weak(dets: list, gap: float, min_keep: float, min_score: float = 0.58,
-                   max_span: float | None = None) -> list:
+                   max_span: float | None = None,
+                   scale: float | None = None, agent: str | None = None, aspect: float = 1.0,
+                   spatial_gap: float | None = None, spatial_dist: float | None = None) -> list:
     """同じエージェントの前後の検出（点が min_score 以上・別の時刻）から gap 秒以上離れた孤立した検出のうち、
     点が min_keep 未満のものを落とす。dets: [(t, x, y, score[, 割り引き])]。
     max_span を指定すると、gap 秒未満で繋がるクラスタ全体の時間幅が max_span 秒以下で
-    その中に min_keep 以上の点が 1 つも無い孤立弱クラスタも落とす。"""
+    その中に min_keep 以上の点が 1 つも無い孤立弱クラスタも落とす。
+    spatial_gap と scale を指定すると、時間的には孤立していても、保持される強い検出から
+    spatial_gap 秒以内かつ走って届く距離（および spatial_dist*scale 以内）にあれば残す。"""
     if max_span is None:
         ts = sorted({round(float(d[0]), 6) for d in dets if d[3] >= min_score})
 
         def lone(t: float) -> bool:
             return all(abs(u - t) >= gap - LONE_EPS for u in ts if abs(u - t) > 1e-6)
-        return [d for d in dets if not (d[3] < min_keep and lone(round(float(d[0]), 6)))]
+        kept = [d for d in dets if not (d[3] < min_keep and lone(round(float(d[0]), 6)))]
+        if spatial_gap is not None and scale is not None:
+            keep_set = {round(float(d[0]), 6) for d in kept}
+            anchors = [d for d in kept if d[3] >= min_score]
+            max_sd = float(spatial_dist) * scale if spatial_dist is not None else math.inf
+            for d in dets:
+                tk = round(float(d[0]), 6)
+                if tk in keep_set or d[3] < min_score:
+                    continue
+                if any(0 < abs(o[0] - d[0]) <= float(spatial_gap) + LONE_EPS
+                       and _dist(d[1:3], o[1:3], aspect) <= min(run_reach(abs(o[0] - d[0]), scale, agent), max_sd)
+                       for o in anchors):
+                    keep_set.add(tk)
+            return [d for d in dets if round(float(d[0]), 6) in keep_set or d[3] >= min_keep]
+        return kept
 
     good = sorted((d for d in dets if d[3] >= min_score), key=lambda x: x[0])
     if not good:
@@ -437,6 +524,17 @@ def drop_lone_weak(dets: list, gap: float, min_keep: float, min_score: float = 0
         if any(d[3] >= min_keep for d in g) or span > max_span + LONE_EPS:
             for d in g:
                 keep_ts.add(round(float(d[0]), 6))
+    if spatial_gap is not None and scale is not None and keep_ts:
+        anchors = [d for d in good if round(float(d[0]), 6) in keep_ts or d[3] >= min_keep]
+        max_sd = float(spatial_dist) * scale if spatial_dist is not None else math.inf
+        for d in good:
+            tk = round(float(d[0]), 6)
+            if tk in keep_ts:
+                continue
+            if any(0 < abs(o[0] - d[0]) <= float(spatial_gap) + LONE_EPS
+                   and _dist(d[1:3], o[1:3], aspect) <= min(run_reach(abs(o[0] - d[0]), scale, agent), max_sd)
+                   for o in anchors):
+                keep_ts.add(tk)
     return [d for d in dets if round(float(d[0]), 6) in keep_ts or d[3] >= min_keep]
 
 
@@ -489,6 +587,37 @@ def _floor_path(walls, a, b, reach, aspect: float):
     if reach is not None and len(pl) > 2 and _polylen(pl, aspect) > reach(b[0] - a[0]):
         return None
     return pl
+
+
+def _is_sharp_turn(chain: list, idx_a: int, a, b, lim_deg: float, aspect: float, scale: float | None) -> bool:
+    """区間 a→b の前後ベクトルと区間ベクトル間の最大折れ角が lim_deg 度を超えるか判定する。"""
+    min_mv = 0.04 * (scale if scale else 1.0)
+    if _dist(a[1:3], b[1:3], aspect) < min_mv:
+        return False
+    idx_b = idx_a + 1
+    v_gap = ((b[1] - a[1]) * aspect, b[2] - a[2])
+    v_in = None
+    if idx_a > 0 and a[0] - chain[idx_a - 1][0] <= 4.0:
+        cand_in = ((a[1] - chain[idx_a - 1][1]) * aspect, a[2] - chain[idx_a - 1][2])
+        if math.hypot(cand_in[0], cand_in[1]) >= min_mv:
+            v_in = cand_in
+    v_out = None
+    if idx_b + 1 < len(chain) and chain[idx_b + 1][0] - b[0] <= 4.0:
+        cand_out = ((chain[idx_b + 1][1] - b[1]) * aspect, chain[idx_b + 1][2] - b[2])
+        if math.hypot(cand_out[0], cand_out[1]) >= min_mv:
+            v_out = cand_out
+    return ((v_in is not None and _turn_angle_deg(v_in, v_gap) > lim_deg)
+            or (v_out is not None and _turn_angle_deg(v_gap, v_out) > lim_deg)
+            or (v_in is not None and v_out is not None and _turn_angle_deg(v_in, v_out) > lim_deg))
+
+
+def _turn_angle_deg(v1: tuple[float, float], v2: tuple[float, float]) -> float:
+    n1 = math.hypot(v1[0], v1[1])
+    n2 = math.hypot(v2[0], v2[1])
+    if n1 <= 1e-9 or n2 <= 1e-9:
+        return 0.0
+    cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+    return math.degrees(math.acos(cos_a))
 
 
 def _polylen(pl: list, aspect: float) -> float:
@@ -672,7 +801,18 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
           rescue_missing: bool = False, anchor_teams: bool = False,
           backfill_start: bool = False, spawn_window: float = 8.0,
           rescued: dict | None = None, swapped: dict | None = None,
-          interp_kind: dict | None = None) -> dict:
+          interp_kind: dict | None = None,
+          interp_max_gap: float | None = None,
+          interp_max_dist: float | None = None,
+          interp_max_detour: float | None = None,
+          interp_max_turn_deg: float | None = None,
+          drop_unfixable_interp: bool = False,
+          max_hold: float | None = None,
+          pre_hold: float | None = None,
+          unknown_reasons: dict | None = None,
+          lone_spatial_gap: float | None = None,
+          lone_spatial_dist: float | None = None,
+          ability_jump_run_pad: bool = False) -> dict:
     """1 ラウンドぶんの照合結果 [(時刻, agents.match の結果)] から、エージェントごとの軌跡。
     返り値 {(team, agent): [(開始からの秒, x, y, conf, src)]}。src は det / interp / tp（採用した跳躍の着地）。
     deaths: {(team, agent): 死んだ時刻} があれば、その時刻以降の検出は鎖に入れず、格子もそこで切る。
@@ -700,6 +840,8 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
     gap = effective_lone_gap(lone_gap, every)
     table = JUMP if rules is None else rules
     by = _dets_by_key(frames, icon_frac, aspect)
+    out = {}
+    missed = []
     has_spawns = bool(spawns and attack_team in (1, 2) and "attack" in spawns and "defense" in spawns)
     if anchor_teams and has_spawns:
         _anchor_teams(by, start, spawns, attack_team, aspect, swapped)
@@ -708,8 +850,6 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
     while start + e <= end + 1e-6:
         times.append(start + e)
         e += every
-    out = {}
-    missed = []
 
     def finalize(key, ch, jp, cut, use_lone):
         ts = [t for t in times if cut is None or t <= cut]
@@ -718,8 +858,15 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
             return run_reach(dt, scale, _a)
         lt = lone_points(ch, gap) if use_lone and gap is not None and lone_hold is not None else None
         kinds: dict | None = {} if interp_kind is not None else None
-        pts = resample(ch, ts, reach=reach, aspect=aspect, tp_times=[j["t"] for j in jp], walls=walls,
-                       lone_times=lt, lone_hold=lone_hold if use_lone else None, kinds=kinds)
+        unk: dict | None = {} if unknown_reasons is not None else None
+        mgap = MAX_GAP if interp_max_gap is None else float(interp_max_gap)
+        mhold = 3.0 if max_hold is None else float(max_hold)
+        pts = resample(ch, ts, max_gap=mgap, hold=mhold, reach=reach, aspect=aspect,
+                       tp_times=[j["t"] for j in jp], walls=walls,
+                       lone_times=lt, lone_hold=lone_hold if use_lone else None, kinds=kinds,
+                       pre_hold=pre_hold, drop_unfixable=drop_unfixable_interp,
+                       interp_max_dist=interp_max_dist, interp_max_detour=interp_max_detour,
+                       interp_max_turn_deg=interp_max_turn_deg, scale=scale, unknown=unk)
         sk = (lambda t, _k=key: skip(_k[0], _k[1], t)) if skip is not None else None
         pts, fx = drop_outliers(pts, reach, aspect=aspect, skip=sk, walls=walls, kinds=kinds)
         if backfill_start and has_spawns and pts:
@@ -727,6 +874,10 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
             pts = _backfill_start(pts, ts, start, own_sp, reach, aspect, walls,
                                   spawn_window=spawn_window, max_gap=MAX_GAP, kinds=kinds)
         if not pts:
+            if unknown_reasons is not None and unk is not None:
+                uk = {round(t - start, 1): unk.get(t, "dropped_empty") for t in ts}
+                if uk:
+                    unknown_reasons[key] = uk
             return False
         if fx and fixed is not None:
             fixed[key] = [round(t - start, 1) for t in fx]
@@ -737,6 +888,13 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
             ks = {round(t - start, 1): kinds[t] for t, _x, _y, _c, s in pts if s == "interp" and t in kinds}
             if ks:
                 interp_kind[key] = ks
+        if unknown_reasons is not None and unk is not None:
+            present = {round(p[0], 6) for p in pts}
+            uk = {round(t - start, 1): unk[t] for t in ts if t in unk and round(t, 6) not in present}
+            if uk:
+                unknown_reasons[key] = uk
+            else:
+                unknown_reasons.pop(key, None)
         out[key] = [(round(t - start, 1), round(x, 4), round(y, 4), c, s) for t, x, y, c, s in pts]
         return True
 
@@ -752,10 +910,13 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
                                     aspect=aspect, ults=(ults or {}).get(key))
         dets_base = dets
         if gap is not None and lone_score is not None:
-            dets = drop_lone_weak(dets, gap, lone_score, max_span=lone_span)
+            dets = drop_lone_weak(dets, gap, lone_score, max_span=lone_span,
+                                  scale=scale, agent=key[1], aspect=aspect,
+                                  spatial_gap=lone_spatial_gap, spatial_dist=lone_spatial_dist)
         rivals = [d[:3] for d in by.get((3 - key[0], key[1]), [])]
         ch, jp = chain_and_jumps(dets, scale, agent=key[1], aspect=aspect, rules=table.get(key[1], {}),
-                                 ults=(ults or {}).get(key), rivals=rivals, walls=walls)
+                                 ults=(ults or {}).get(key), rivals=rivals, walls=walls,
+                                 ability_jump_run_pad=ability_jump_run_pad)
         if not ch or not finalize(key, ch, jp, cut, True):
             if rescue_missing and dets_base:
                 missed.append((key, dets_base, cut, rivals))
@@ -764,11 +925,19 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
         for stage, min_sc in ((1, 0.58), (2, 0.45)):
             ch, jp = chain_and_jumps(dets_base, scale, agent=key[1], aspect=aspect, min_score=min_sc,
                                      rules=table.get(key[1], {}), ults=(ults or {}).get(key),
-                                     rivals=rivals, walls=walls)
+                                     rivals=rivals, walls=walls,
+                                     ability_jump_run_pad=ability_jump_run_pad)
             if ch and finalize(key, ch, jp, cut, False):
                 if rescued is not None:
                     rescued[key] = stage
                 break
+    if unknown_reasons is not None:
+        for key in by:
+            if key not in out and key not in unknown_reasons:
+                cut = (deaths or {}).get(key)
+                ts = [t for t in times if cut is None or t <= cut]
+                if ts:
+                    unknown_reasons[key] = {round(t - start, 1): "no_valid_chain" for t in ts}
     return out
 
 

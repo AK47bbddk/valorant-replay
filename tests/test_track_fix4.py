@@ -149,14 +149,32 @@ def test_agent_tracks_without_deaths_keep_everything(monkeypatch, tmp_path):
 
 
 def test_track_params_defaults_and_null():
-    assert TT._track_params({}) == {"death_grace": 1.0, "lone_gap": None, "lone_score": None,
-                                    "lone_hold": None, "lone_span": None, "early_enemy_sec": None,
-                                    "rescue_missing": False, "anchor_teams": False, "backfill_start": False}
+    base_extra = {
+        "interp_max_gap": None,
+        "interp_max_dist": None,
+        "interp_max_detour": None,
+        "interp_max_turn_deg": None,
+        "drop_unfixable_interp": False,
+        "max_hold": None,
+        "pre_hold": None,
+        "lone_spatial_gap": None,
+        "lone_spatial_dist": None,
+        "ability_jump_run_pad": False,
+    }
+    assert TT._track_params({}) == {
+        "death_grace": 1.0, "lone_gap": None, "lone_score": None,
+        "lone_hold": None, "lone_span": None, "early_enemy_sec": None,
+        "rescue_missing": False, "anchor_teams": False, "backfill_start": False,
+        **base_extra,
+    }
     got = TT._track_params({"tactics": {"track": {"death_grace": None, "lone_gap": 4, "lone_score": 0.7,
                                                   "lone_hold": 1.5}}})
-    assert got == {"death_grace": None, "lone_gap": 4.0, "lone_score": 0.7, "lone_hold": 1.5,
-                   "lone_span": None, "early_enemy_sec": None,
-                   "rescue_missing": False, "anchor_teams": False, "backfill_start": False}
+    assert got == {
+        "death_grace": None, "lone_gap": 4.0, "lone_score": 0.7, "lone_hold": 1.5,
+        "lone_span": None, "early_enemy_sec": None,
+        "rescue_missing": False, "anchor_teams": False, "backfill_start": False,
+        **base_extra,
+    }
 
 
 # ---- 対策3：孤立した弱い検出 -------------------------------------------------------------------

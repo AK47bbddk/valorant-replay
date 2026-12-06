@@ -373,7 +373,10 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
           neg_roster_gate: bool = False,
           static_diff: float | None = 0.04, static_max_score: float = 0.66,
           elapsed: float | None = None, spawn_window: float = 8.0,
-          spawns: dict | None = None, spawn_radius: float = 0.12) -> list[dict]:
+          spawns: dict | None = None, spawn_radius: float = 0.12,
+          mpass2_min_score: float | None = None, mpass2_reject_worse: bool = False,
+          prior_speed_scale: bool = False, prior_min_sep: float = 0.6,
+          prior_fs_margin: float | None = None) -> list[dict]:
     """ミニマップ 1 枚で、誰がどこにいるか。
     ① 縁の輪（暖色・寒色・観戦中の黄色）から、アイコンらしい場所の候補を多めに拾う（重なったアイコンも
        拾えるよう、近い候補も残す）
@@ -469,14 +472,19 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
     S_raw = S.copy()
     boosted = np.zeros(S.shape, bool)
     prior = [e for e in (prior or []) if e.get("agent") and e.get("team") in (1, 2)]
+    run_mult: dict[str, float] = {}
+    if prior_speed_scale:
+        from .track import RUN as _TRACK_RUN
+        run_mult = _TRACK_RUN
     if prior and len(cands):
         # 前後のフレームで近くに確かに見つかった (チーム, エージェント) の点を底上げする
         for j, (t, a) in enumerate(slots):
             ps = [e for e in prior if e["team"] == t and e["agent"] == a]
             if not ps:
                 continue
+            mv_lim = prior_move * run_mult.get(a, 1.0) if prior_speed_scale else prior_move
             for i, f in enumerate(cands):
-                if any(math.hypot(f["x"] - e["x"], f["y"] - e["y"]) <= prior_move for e in ps):
+                if any(math.hypot(f["x"] - e["x"], f["y"] - e["y"]) <= mv_lim for e in ps):
                     S[i, j] += prior_bonus
                     boosted[i, j] = True
 
@@ -679,7 +687,15 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
         if not bg_ok(i, j):
             reasons[i] = "bg"
             continue
+        if mpass2_reject_worse and not boosted[i, j]:
+            sec_all = second_for(i, a, t)
+            if float(S[i, j]) < sec_all:
+                reasons[i] = "margin"
+                continue
         sec = second_for(i, a, t, exclude=kept)
+        if sec <= -0.99 and mpass2_min_score is not None and not boosted[i, j] and float(S[i, j]) < float(mpass2_min_score):
+            reasons[i] = "margin"
+            continue
         if strict and len(team_agents(cands[i])) > 1 and float(S[i, j]) - sec < margin_limit(i, a):
             reasons[i] = "margin"
             continue
@@ -784,18 +800,19 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                 continue
             tpl = cv2.resize(icons[a], (d, d), interpolation=cv2.INTER_AREA)
             others = [a2 for a2 in dict.fromkeys(teams.get(t) or []) if a2 in icons and a2 != a]
+            mv_lim = prior_move * run_mult.get(a, 1.0) if prior_speed_scale else prior_move
             best_hit = None
             for e in ps:
                 ex, ey = e["x"] * W, e["y"] * H
-                x0, x1 = max(0, int(ex - prior_move * W) - d // 2), min(W, int(ex + prior_move * W) + d // 2 + 1)
-                y0, y1 = max(0, int(ey - prior_move * H) - d // 2), min(H, int(ey + prior_move * H) + d // 2 + 1)
+                x0, x1 = max(0, int(ex - mv_lim * W) - d // 2), min(W, int(ex + mv_lim * W) + d // 2 + 1)
+                y0, y1 = max(0, int(ey - mv_lim * H) - d // 2), min(H, int(ey + mv_lim * H) + d // 2 + 1)
                 if x1 - x0 <= d or y1 - y0 <= d:
                     continue
                 r = cv2.matchTemplate(img[y0:y1, x0:x1], tpl, cv2.TM_CCOEFF_NORMED, mask=fmask)
                 r = np.nan_to_num(r, nan=-1.0, posinf=-1.0, neginf=-1.0)
                 _, mv, _, (bx, by) = cv2.minMaxLoc(r)
                 cx, cy = x0 + bx + d // 2, y0 + by + d // 2
-                if math.hypot(cx / W - e["x"], cy / H - e["y"]) > prior_move:
+                if math.hypot(cx / W - e["x"], cy / H - e["y"]) > mv_lim:
                     continue
                 if best_hit is None or mv > best_hit[0]:
                     best_hit = (mv, cx, cy)
@@ -809,10 +826,11 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                 continue
             if _ring_frac(img, cx, cy, D, FACE_RING[color]) < 0.15:
                 continue
-            if any(math.hypot(o["x"] * W - cx, o["y"] * H - cy) < 0.6 * D for o in out):
+            if any(math.hypot(o["x"] * W - cx, o["y"] * H - cy) < float(prior_min_sep) * D for o in out):
                 continue
             sec = max((fscore((cx, cy), a2) for a2 in others), default=-1.0)
-            if others and point - sec < margin + fs_margin:
+            req_m = (margin + fs_margin) if prior_fs_margin is None else float(prior_fs_margin)
+            if others and point - sec < req_m:
                 continue
             used[t] += 1
             out.append({"agent": a, "team": t, "x": cx / W, "y": cy / H, "score": round(point, 2),
@@ -981,29 +999,35 @@ def drop_dead(found: list[dict], t: float, deaths: dict | None, grace: float | N
 
 
 def priors_for(times: list[float], results: list[list[dict]], k: int, window: float = 2.5,
-               strong: float = 0.66) -> list[dict]:
+               strong: float = 0.66, overlap_margin: float | None = None) -> list[dict]:
     """k 番目のフレームの prior：同じラウンドの前後 window 秒のほかのフレームで、点が strong 以上の検出
-    （重なり・灰色帯・prior で残したものは使わない。prior で残したものを使うと自分で自分を支えてしまう）。
+    （灰色帯・prior で残したものは使わない。overlap は overlap_margin 指定時のみ
+    overlap_margin <= margin <= 1.0 を満たす高信頼重なりに限り許可する）。
     times・results はラウンドを跨がないこと。"""
     out = []
     for k2, (t2, found) in enumerate(zip(times, results)):
         if k2 == k or abs(t2 - times[k]) > window:
             continue
         for e in found or []:
-            if (e.get("agent") and e.get("score", 0.0) >= strong and not e.get("overlap")
+            if not (e.get("agent") and e.get("score", 0.0) >= strong
                     and e.get("tier") != "gray" and not e.get("prior") and e.get("source") != "prior"):
-                out.append({"team": e["team"], "agent": e["agent"], "x": e["x"], "y": e["y"],
-                            "score": e["score"]})
+                continue
+            if e.get("overlap"):
+                mg = e.get("margin")
+                if overlap_margin is None or mg is None or not (float(overlap_margin) <= float(mg) <= 1.0):
+                    continue
+            out.append({"team": e["team"], "agent": e["agent"], "x": e["x"], "y": e["y"],
+                        "score": e["score"]})
     return out
 
 
 def rematch_with_priors(times: list[float], results: list[list[dict]], rematch, window: float = 2.5,
-                        strong: float = 0.66) -> list[list[dict]]:
+                        strong: float = 0.66, overlap_margin: float | None = None) -> list[list[dict]]:
     """1 周目の結果（results、times と同じ並び・同じラウンド）から各フレームの prior を作り、prior があるフレームだけ
     rematch(k, prior) で照合し直す（match に prior を渡す関数）。prior が無いフレームは 1 周目のまま。"""
     out = []
     for k in range(len(results)):
-        pr = priors_for(times, results, k, window=window, strong=strong)
+        pr = priors_for(times, results, k, window=window, strong=strong, overlap_margin=overlap_margin)
         out.append(rematch(k, pr) if pr else results[k])
     return out
 

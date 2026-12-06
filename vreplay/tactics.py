@@ -1551,8 +1551,29 @@ def _agent_match_params(cfg: dict) -> dict:
             "gray_floor", "gray_margin", "gray_face_std", "gray_ring", "face_inner",
             "bg_mode", "cand_nms", "cand_per_color", "face_search", "cap_over", "gray_crowded",
             "fs_point", "fs_margin", "gray_w", "self_norm", "exclusive_dist", "neg_diff",
-            "static_diff", "static_max_score", "spawn_radius")
+            "static_diff", "static_max_score", "spawn_radius",
+            "mpass2_min_score", "mpass2_reject_worse")
     return {k: am[k] for k in keys if k in am}
+
+
+def _build_temporal_params(tp: dict) -> dict:
+    """tactics.agent_temporal の辞書から照合・再照合用パラメータ辞書を組み立てる。"""
+    m = {
+        "prior_bonus": float(tp.get("bonus", 0.08)),
+        "prior_move": float(tp.get("max_move", 0.08)),
+        "prior_relax": float(tp.get("relax", 0.06)),
+        "prior_search": bool(tp.get("search", True)),
+    }
+    if "speed_scale" in tp:
+        m["prior_speed_scale"] = bool(tp["speed_scale"])
+    if "min_sep" in tp:
+        m["prior_min_sep"] = float(tp["min_sep"])
+    if "fs_margin" in tp and tp["fs_margin"] is not None:
+        m["prior_fs_margin"] = float(tp["fs_margin"])
+    out = {"window": float(tp.get("window", 2.5)), "strong": float(tp.get("strong", 0.66)), "match": m}
+    if "overlap_margin" in tp and tp["overlap_margin"] is not None:
+        out["overlap_margin"] = float(tp["overlap_margin"])
+    return out
 
 
 def _agent_temporal(cfg: dict) -> dict | None:
@@ -1560,9 +1581,7 @@ def _agent_temporal(cfg: dict) -> dict | None:
     tp = (cfg.get("tactics") or {}).get("agent_temporal") or {}
     if not tp.get("enabled"):
         return None
-    return {"window": float(tp.get("window", 2.5)), "strong": float(tp.get("strong", 0.66)),
-            "match": {"prior_bonus": float(tp.get("bonus", 0.08)), "prior_move": float(tp.get("max_move", 0.08)),
-                      "prior_relax": float(tp.get("relax", 0.06)), "prior_search": bool(tp.get("search", True))}}
+    return _build_temporal_params(tp)
 
 
 def _track_params(cfg: dict) -> dict:
@@ -1580,7 +1599,17 @@ def _track_params(cfg: dict) -> dict:
             "lone_span": num("lone_span", None), "early_enemy_sec": num("early_enemy_sec", None),
             "rescue_missing": bool(tk.get("rescue_missing", False)),
             "anchor_teams": bool(tk.get("anchor_teams", False)),
-            "backfill_start": bool(tk.get("backfill_start", False))}
+            "backfill_start": bool(tk.get("backfill_start", False)),
+            "interp_max_gap": num("interp_max_gap", None),
+            "interp_max_dist": num("interp_max_dist", None),
+            "interp_max_detour": num("interp_max_detour", None),
+            "interp_max_turn_deg": num("interp_max_turn_deg", None),
+            "drop_unfixable_interp": bool(tk.get("drop_unfixable_interp", False)),
+            "max_hold": num("max_hold", None),
+            "pre_hold": num("pre_hold", None),
+            "lone_spatial_gap": num("lone_spatial_gap", None),
+            "lone_spatial_dist": num("lone_spatial_dist", None),
+            "ability_jump_run_pad": bool(tk.get("ability_jump_run_pad", False))}
 
 
 def _spawns_of(placed: list[dict] | None) -> dict[str, tuple[float, float]]:
@@ -1657,6 +1686,7 @@ def _agent_positions(cfg, meta, keep, agent_teams, color_team, mask, reg, placed
                                  spawn_window=spawn_window, spawns=spawns,
                                  **tp["match"]),
                 window=tp["window"], strong=tp["strong"],
+                overlap_margin=tp.get("overlap_margin"),
             )
             per = [(x[0], f2) for x, f2 in zip(per, res2)]
         for (_d, _t, mm), (_dt, f_) in zip(frames, per):
@@ -1964,7 +1994,8 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
                 times = [res[k][1][0] for k in ks]
                 found = [res[k][1][1] for k in ks]
                 for li, k in enumerate(ks):
-                    pri[k] = AG.priors_for(times, found, li, window=tp["window"], strong=tp["strong"]) or None
+                    pri[k] = AG.priors_for(times, found, li, window=tp["window"], strong=tp["strong"],
+                                           overlap_margin=tp.get("overlap_margin")) or None
             redo = [k for k in range(len(todo)) if pri[k] and _is_valid(todo[k][1][1])]
             for k, r2 in zip(redo, ex.map(lambda k: one(todo[k][1], todo[k][0], prior=pri[k]), redo)):
                 res[k] = (todo[k][0], r2)
@@ -1982,6 +2013,7 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
         fixed: dict = {}
         jumps: dict = {}
         interp_kind_d: dict = {}
+        unknown_reasons_d: dict = {}
         side1 = _canon(rt.get("side1"))
         atk_team = 1 if side1 == ATTACK else 2 if side1 == DEFENSE else None
         trk = TR.build(found, start, float(rt["end"]), scale, every=every, aspect=aspect,
@@ -1992,7 +2024,18 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
                        spawns=spawns, attack_team=atk_team,
                        rescue_missing=tk["rescue_missing"], anchor_teams=tk["anchor_teams"],
                        backfill_start=tk["backfill_start"], spawn_window=spawn_window,
-                       interp_kind=interp_kind_d)
+                       interp_kind=interp_kind_d,
+                       interp_max_gap=tk["interp_max_gap"],
+                       interp_max_dist=tk["interp_max_dist"],
+                       interp_max_detour=tk["interp_max_detour"],
+                       interp_max_turn_deg=tk["interp_max_turn_deg"],
+                       drop_unfixable_interp=tk["drop_unfixable_interp"],
+                       max_hold=tk["max_hold"],
+                       pre_hold=tk["pre_hold"],
+                       unknown_reasons=unknown_reasons_d,
+                       lone_spatial_gap=tk["lone_spatial_gap"],
+                       lone_spatial_dist=tk["lone_spatial_dist"],
+                       ability_jump_run_pad=tk["ability_jump_run_pad"])
         out: dict = {}
         for (team, agent), pts in trk.items():
             lst = []
@@ -2014,6 +2057,8 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
             rt["tracks_jumps"] = {f"{tm}:{ag}": js for (tm, ag), js in sorted(jumps.items())}
         if interp_kind_d:                           # 補間点（src == "interp"）の種別
             rt["tracks_interp_kind"] = {f"{tm}:{ag}": ks for (tm, ag), ks in sorted(interp_kind_d.items()) if ks}
+        if unknown_reasons_d:                       # 不明にした時刻（欠測・補間除外）の理由
+            rt["tracks_unknown_reasons"] = {f"{tm}:{ag}": ks for (tm, ag), ks in sorted(unknown_reasons_d.items()) if ks}
     if out_dir and int((cfg.get("tactics") or {}).get("match_dump") or 0) >= 1:
         _match_dump(out_dir, res, {n: float(rt["start"]) for n, rt in round_tac.items()}, log)
     if log:
