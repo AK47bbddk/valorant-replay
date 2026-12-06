@@ -370,7 +370,10 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
           exclusive_dist: float | None = None,
           neg_icons: dict[str, np.ndarray] | None = None, neg_diff: float | None = None,
           team_masks: dict[int, np.ndarray] | None = None,
-          neg_roster_gate: bool = False) -> list[dict]:
+          neg_roster_gate: bool = False,
+          static_diff: float | None = 0.04, static_max_score: float = 0.66,
+          elapsed: float | None = None, spawn_window: float = 8.0,
+          spawns: dict | None = None, spawn_radius: float = 0.12) -> list[dict]:
     """ミニマップ 1 枚で、誰がどこにいるか。
     ① 縁の輪（暖色・寒色・観戦中の黄色）から、アイコンらしい場所の候補を多めに拾う（重なったアイコンも
        拾えるよう、近い候補も残す）
@@ -817,6 +820,19 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                         "margin": round(point - sec, 2), "source": "prior"})
             kept.add((t, a))
 
+    if background is not None and static_diff is not None and out:
+        out, static_lost = filter_static(
+            img, background, out, icons, D,
+            face_inner=face_inner, gray_w=gray_w, off=off,
+            static_diff=static_diff, static_max_score=static_max_score,
+            elapsed=elapsed, spawn_window=spawn_window, spawns=spawns, spawn_radius=spawn_radius,
+        )
+        if debug is not None:
+            for e in static_lost:
+                debug.append({"x": round(e["x"], 4), "y": round(e["y"], 4), "color": e.get("rim"),
+                              "agent": e["agent"], "score": e["score"], "second": None, "second_agent": None,
+                              "faces": {}, "ring": e.get("ring", 0.0), "reason": "static"})
+
     if neg_icons and neg_diff is not None and out:
         use_neg = neg_icons
         if neg_roster_gate:
@@ -878,6 +894,55 @@ def filter_neg(img: np.ndarray, found: list[dict], neg_icons: dict[str, np.ndarr
             lost.append(e)
         else:
             kept.append(e)
+    return kept, lost
+
+
+def filter_static(
+    img: np.ndarray,
+    background: np.ndarray | None,
+    found: list[dict],
+    icons: dict[str, np.ndarray],
+    D: float,
+    *,
+    face_inner: float = 0.38,
+    gray_w: float = 0.0,
+    off: dict[str, float] | None = None,
+    static_diff: float | None = 0.04,
+    static_max_score: float = 0.66,
+    elapsed: float | None = None,
+    spawn_window: float = 8.0,
+    spawns: dict[str, tuple[float, float]] | None = None,
+    spawn_radius: float = 0.12,
+) -> tuple[list[dict], list[dict]]:
+    """背景画像と同一位置で同程度の顔スコアを示す静止模様（マップ構造の誤検出）を除外する。"""
+    if background is None or static_diff is None or not found or background.shape[:2] != img.shape[:2]:
+        return found, []
+    H, W = img.shape[:2]
+    in_window = elapsed is not None and float(elapsed) <= float(spawn_window)
+    kept, lost = [], []
+    for e in found:
+        score = float(e.get("score") or 0.0)
+        if not (score < static_max_score or e.get("source") in ("face", "prior")):
+            kept.append(e)
+            continue
+        if spawns:
+            if in_window and any(
+                math.hypot(float(e["x"]) - sx, float(e["y"]) - sy) <= spawn_radius
+                for sx, sy in spawns.values()
+            ):
+                kept.append(e)
+                continue
+        elif not spawns and in_window:
+            kept.append(e)
+            continue
+        a = e.get("agent")
+        if a in icons:
+            px = (int(round(float(e["x"]) * W)), int(round(float(e["y"]) * H)))
+            bs = _face_score(background, px, icons[a], D, inner=face_inner, gray_w=gray_w) + float((off or {}).get(a, 0.0))
+            if bs >= score - float(static_diff):
+                lost.append({**e, "bg_score": round(bs, 3)})
+                continue
+        kept.append(e)
     return kept, lost
 
 

@@ -415,6 +415,31 @@ def _wanted_times(rlist: list[dict], every: float) -> list[float]:
     return sorted(t for t in out if t >= 0)
 
 
+def is_valid_minimap_frame(
+    mm: np.ndarray | None,
+    mask: np.ndarray | None,
+    *,
+    outline: np.ndarray | None = None,
+    strict_shape: bool = False,
+) -> bool:
+    """ミニマップ枠の単一フレームが有効なミニマップ（暗転・カットアウェイでない）かを判定する。
+    mask が None の場合は True。shape 不一致時は strict_shape=True なら False（旧 analyze_video 互換）、
+    False なら True（縮小/別サイズ入力を弾かない）を返す。"""
+    if mm is None or not isinstance(mm, np.ndarray) or mm.size == 0:
+        if outline is None or not isinstance(outline, np.ndarray) or outline.size == 0:
+            return False
+        shape = outline.shape[:2]
+    else:
+        shape = mm.shape[:2]
+    if mask is None:
+        return True
+    if mask.shape[:2] != shape:
+        return not strict_shape
+    from . import minimap as MM
+    line = outline if outline is not None else MM._outline(mm)
+    return bool(MM._frame_matches_mask(mask, line, min_f=0.30, max_line_frac=0.048))
+
+
 def analyze_video(cfg: dict, path: Path, map_name: str, rounds: list[dict],
                   out_dir: Path | None = None, log=print, store=None, obs=None, alive_fn=None,
                   agent_teams: dict | None = None) -> dict | None:
@@ -593,7 +618,7 @@ def analyze_video(cfg: dict, path: Path, map_name: str, rounds: list[dict],
             near = dist <= max(3.0, 0.02 * mask.shape[0])
     by_round: dict[int, list[tuple[float, dict, list[dict], bool]]] = {}
     for t, r, found, line_mm in raw:
-        is_valid = not (mask is not None and not MM._frame_matches_mask(mask, line_mm, min_f=0.30, max_line_frac=0.048))
+        is_valid = is_valid_minimap_frame(None, mask, outline=line_mm, strict_shape=True)
         if is_valid:
             if near is not None:
                 hh, ww = near.shape
@@ -859,7 +884,7 @@ def analyze_video(cfg: dict, path: Path, map_name: str, rounds: list[dict],
                     valid_frs: list[tuple[float, float, np.ndarray]] = []
                     for d_, t_, cand_mm in frames:
                         if mask is not None and cand_mm.shape[:2] == mask.shape[:2]:
-                            if not MM._frame_matches_mask(mask, MM._outline(cand_mm), min_f=0.30, max_line_frac=0.048):
+                            if not is_valid_minimap_frame(cand_mm, mask):
                                 continue
                         elif not is_black_canvas and not MM.detect_minimap_region(cand_mm)[0]:
                             continue
@@ -1525,7 +1550,8 @@ def _agent_match_params(cfg: dict) -> dict:
             "filled_rescue", "tpl_fill_min", "margin_exclusive", "margin_pair",
             "gray_floor", "gray_margin", "gray_face_std", "gray_ring", "face_inner",
             "bg_mode", "cand_nms", "cand_per_color", "face_search", "cap_over", "gray_crowded",
-            "fs_point", "fs_margin", "gray_w", "self_norm", "exclusive_dist", "neg_diff")
+            "fs_point", "fs_margin", "gray_w", "self_norm", "exclusive_dist", "neg_diff",
+            "static_diff", "static_max_score", "spawn_radius")
     return {k: am[k] for k in keys if k in am}
 
 
@@ -1585,6 +1611,8 @@ def _agent_positions(cfg, meta, keep, agent_teams, color_team, mask, reg, placed
     am = _agent_match_params(cfg)
     neg_icons = AG.load_neg_icons() if am.get("neg_diff") is not None else None
     tp = _agent_temporal(cfg)
+    spawns = _spawns_of(placed)
+    spawn_window = float((cfg.get("tactics") or {}).get("spawn_window_seconds", 8.0))
     ct_fn = color_team if callable(color_team) else (lambda n_, _c=color_team: _c)
     base = board_base(background, mask, art=art)
     out = {}
@@ -1606,19 +1634,27 @@ def _agent_positions(cfg, meta, keep, agent_teams, color_team, mask, reg, placed
         per = []
 
         def mt(mm, **kw):
+            if not is_valid_minimap_frame(mm, mask):
+                return []
             return AG.match(mm, icons, agent_teams, color_team_n, icon_frac=icon_frac,
                             mask=mask if mask is not None and mask.shape[:2] == mm.shape[:2] else None,
                             alive=alive, background=background if background.shape[:2] == mm.shape[:2] else None,
                             neg_icons=neg_icons, **am, **kw)
+        rt_n = (round_tac or {}).get(n)
+        start = rt_n.get("start") if isinstance(rt_n, dict) else None
         for d_, t_, mm in frames:
             t_masks = opening_fn(n, t_) if opening_fn is not None else None
-            per.append((t_ - frames[0][1] + d_, mt(mm, team_masks=t_masks)))
+            elapsed = (float(t_) - float(start)) if start is not None else None
+            per.append((t_ - frames[0][1] + d_, mt(mm, team_masks=t_masks, elapsed=elapsed,
+                                                  spawn_window=spawn_window, spawns=spawns)))
         if tp is not None and len(per) > 1:
             # 節目の前後の何枚かで、ほかのフレームで確かに見つかった検出を prior にして照合し直す
             res2 = AG.rematch_with_priors(
                 [x[0] for x in per], [x[1] for x in per],
                 lambda k, pr: mt(frames[k][2], prior=pr,
                                  team_masks=(opening_fn(n, frames[k][1]) if opening_fn is not None else None),
+                                 elapsed=((float(frames[k][1]) - float(start)) if start is not None else None),
+                                 spawn_window=spawn_window, spawns=spawns,
                                  **tp["match"]),
                 window=tp["window"], strong=tp["strong"],
             )
@@ -1873,9 +1909,21 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
 
     tp = _agent_temporal(cfg)
     tk = _track_params(cfg)
+    spawn_window = float((cfg.get("tactics") or {}).get("spawn_window_seconds", 8.0))
+    valid_cache: dict[int, bool] = {}
+
+    def _is_valid(m_img: np.ndarray | None) -> bool:
+        key = id(m_img)
+        v = valid_cache.get(key)
+        if v is None:
+            v = is_valid_minimap_frame(m_img, mask)
+            valid_cache[key] = v
+        return v
 
     def one(item, n=0, prior=None):
         t, mm = item
+        if not _is_valid(mm):
+            return t, []
         deaths_n = (deaths_by_n or {}).get(n)
         if prior is None and id(mm) in cache:
             return t, AG.drop_dead(cache[id(mm)], t, deaths_n, tk["death_grace"])
@@ -1887,10 +1935,15 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
             except Exception:
                 alive = None
         t_masks = opening_fn(n, t) if opening_fn is not None else None
+        rt_n = (round_tac or {}).get(n)
+        start = rt_n.get("start") if isinstance(rt_n, dict) else None
+        elapsed = (float(t) - float(start)) if start is not None else None
         found = AG.match(mm, icons, agent_teams, ct_fn(n), icon_frac=icon_frac,
                          mask=mask if mask is not None and mask.shape[:2] == mm.shape[:2] else None,
                          alive=alive, background=background if background.shape[:2] == mm.shape[:2] else None,
-                         neg_icons=neg_icons, team_masks=t_masks, **am, **({"prior": prior, **tp["match"]} if prior else {}))
+                         neg_icons=neg_icons, team_masks=t_masks,
+                         elapsed=elapsed, spawn_window=spawn_window, spawns=spawns,
+                         **am, **({"prior": prior, **tp["match"]} if prior else {}))
         # 死んだ選手（キルの時刻 + death_grace 秒以降）の検出は、cap_over で残したものも含めて使わない
         return t, AG.drop_dead(found, t, deaths_n, tk["death_grace"])
 
@@ -1912,7 +1965,7 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
                 found = [res[k][1][1] for k in ks]
                 for li, k in enumerate(ks):
                     pri[k] = AG.priors_for(times, found, li, window=tp["window"], strong=tp["strong"]) or None
-            redo = [k for k in range(len(todo)) if pri[k]]
+            redo = [k for k in range(len(todo)) if pri[k] and _is_valid(todo[k][1][1])]
             for k, r2 in zip(redo, ex.map(lambda k: one(todo[k][1], todo[k][0], prior=pri[k]), redo)):
                 res[k] = (todo[k][0], r2)
     found_by_n: dict[int, list] = {}
@@ -1928,6 +1981,7 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
         rules = TR.jump_rules((cfg.get("tactics") or {}).get("jump"))
         fixed: dict = {}
         jumps: dict = {}
+        interp_kind_d: dict = {}
         side1 = _canon(rt.get("side1"))
         atk_team = 1 if side1 == ATTACK else 2 if side1 == DEFENSE else None
         trk = TR.build(found, start, float(rt["end"]), scale, every=every, aspect=aspect,
@@ -1937,7 +1991,8 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
                        lone_span=tk["lone_span"], early_enemy_sec=tk["early_enemy_sec"],
                        spawns=spawns, attack_team=atk_team,
                        rescue_missing=tk["rescue_missing"], anchor_teams=tk["anchor_teams"],
-                       backfill_start=tk["backfill_start"])
+                       backfill_start=tk["backfill_start"], spawn_window=spawn_window,
+                       interp_kind=interp_kind_d)
         out: dict = {}
         for (team, agent), pts in trk.items():
             lst = []
@@ -1957,6 +2012,8 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
             rt["tracks_fixed"] = {f"{tm}:{ag}": es for (tm, ag), es in sorted(fixed.items())}
         if jumps:                                   # 採用した跳躍（開始からの秒）
             rt["tracks_jumps"] = {f"{tm}:{ag}": js for (tm, ag), js in sorted(jumps.items())}
+        if interp_kind_d:                           # 補間点（src == "interp"）の種別
+            rt["tracks_interp_kind"] = {f"{tm}:{ag}": ks for (tm, ag), ks in sorted(interp_kind_d.items()) if ks}
     if out_dir and int((cfg.get("tactics") or {}).get("match_dump") or 0) >= 1:
         _match_dump(out_dir, res, {n: float(rt["start"]) for n, rt in round_tac.items()}, log)
     if log:

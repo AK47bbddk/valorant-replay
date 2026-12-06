@@ -45,12 +45,85 @@ def _lab(e: float) -> str:
     return f"{left // 60}:{left % 60:02d}"
 
 
-def from_tracks(r: dict, k: int = 4, start: float = 10.0) -> dict | None:
+def _resolve_show_low_interp(show_low_interp: bool | None = None, cfg: dict | None = None) -> bool:
+    if show_low_interp is not None:
+        return bool(show_low_interp)
+    return bool(((cfg or {}).get("display") or {}).get("show_low_interp", False))
+
+
+def _is_numeric_score(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _lookup_interp_kind(interp_kind_map, agent, t, *, team_key=None) -> bool:
+    if not interp_kind_map or agent is None:
+        return False
+    t_keys = [t]
+    if t is not None:
+        t_keys.append(str(t))
+        if isinstance(t, (int, float)) and not isinstance(t, bool):
+            rt = round(float(t))
+            t_keys.extend([rt, str(rt), float(rt)])
+    for tk in t_keys:
+        if (agent, tk) in interp_kind_map and interp_kind_map[(agent, tk)]:
+            return True
+    if team_key is not None:
+        key_candidates = [f"{team_key}:{agent}", agent]
+        tmap = interp_kind_map.get(team_key)
+        if isinstance(tmap, dict):
+            amap = tmap.get(agent)
+            if isinstance(amap, dict) and any(amap.get(tk) for tk in t_keys):
+                return True
+    else:
+        key_candidates = [
+            k for k in interp_kind_map
+            if isinstance(k, str) and (k == agent or k.endswith(f":{agent}"))
+        ]
+    for kc in key_candidates:
+        amap = interp_kind_map.get(kc)
+        if isinstance(amap, dict) and any(amap.get(tk) for tk in t_keys):
+            return True
+    return False
+
+
+def _point_hidden(pt, *, agent=None, t=None, interp_kind_map=None, min_score: float = 0.62, team_key=None) -> bool:
+    """score < min_score または interp 点なら True を返す（score が文字列等の非数値なら無視）。"""
+    if isinstance(pt, dict):
+        if pt.get("src") == "interp" or pt.get("source") == "interp" or bool(pt.get("interp_kind")):
+            return True
+        if _lookup_interp_kind(interp_kind_map, agent, t if t is not None else pt.get("t"), team_key=team_key):
+            return True
+        for k in ("score", "conf"):
+            v = pt.get(k)
+            if _is_numeric_score(v) and float(v) < float(min_score):
+                return True
+        return False
+    if isinstance(pt, (list, tuple)):
+        if len(pt) >= 5 and pt[4] == "interp":
+            return True
+        if _lookup_interp_kind(interp_kind_map, agent, t if t is not None else (pt[0] if len(pt) >= 1 else None), team_key=team_key):
+            return True
+        if len(pt) >= 4 and _is_numeric_score(pt[3]) and float(pt[3]) < float(min_score):
+            return True
+    return False
+
+
+def from_tracks(
+    r: dict,
+    k: int = 4,
+    start: float = 10.0,
+    *,
+    show_low_interp: bool | None = None,
+    min_score: float = 0.62,
+    cfg: dict | None = None,
+) -> dict | None:
     """1 ラウンドのエージェントの軌跡（5 秒ごとの追跡）→ 開始 10 秒から設置まで（設置が無ければ 60 秒まで）を
     k 枚に等分した節目の駒。最後の節目は設置の瞬間（「設置 0:47」）。"""
     tr = r.get("tracks") or {}
     if len(tr) < 3:
         return None
+    show = _resolve_show_low_interp(show_low_interp, cfg)
+    ik_map = r.get("tracks_interp_kind")
     pe = r.get("plant_e")
     end = float(pe) if pe is not None else 60.0
     if end - start < 8:
@@ -59,9 +132,15 @@ def from_tracks(r: dict, k: int = 4, start: float = 10.0) -> dict | None:
     ts = sorted({round(t / 5) * 5 if j < k - 1 else round(t) for j, t in enumerate(ts)})
     dots = []
     for a, pts in tr.items():
+        valid_pts = (pts or []) if show else [
+            q for q in (pts or [])
+            if not _point_hidden(q, agent=a, t=(q[0] if isinstance(q, (list, tuple)) and q else None), interp_kind_map=ik_map, min_score=min_score)
+        ]
+        if len(valid_pts) < 2:
+            continue
         seq = []
         for t in ts:
-            p = min(pts, key=lambda q: abs(q[0] - t)) if pts else None
+            p = min(valid_pts, key=lambda q: abs(q[0] - t)) if valid_pts else None
             seq.append((p[1], p[2]) if p is not None and abs(p[0] - t) <= 4 and 0 <= p[1] <= 1 and 0 <= p[2] <= 1 else None)
         if sum(1 for q in seq if q) < 2:
             continue
@@ -80,23 +159,45 @@ def from_tracks(r: dict, k: int = 4, start: float = 10.0) -> dict | None:
     return {"marks": marks, "dots": dots}
 
 
-def from_round(r: dict, marks=MARKS) -> dict | None:
+def from_round(
+    r: dict,
+    marks=MARKS,
+    *,
+    show_low_interp: bool | None = None,
+    min_score: float = 0.62,
+    cfg: dict | None = None,
+) -> dict | None:
     """1 ラウンドのエージェントの位置（アイコン照合）→ 節目ごとの駒。設置より後の節目は使わない。"""
     ag = r.get("agents") or {}
     pe = r.get("plant_e")
     use = [(m, e) for m, e in marks if ag.get(m) and (pe is None or e <= float(pe) + 2)]
     if len(use) < 2:
         return None
+    show = _resolve_show_low_interp(show_low_interp, cfg)
+    ik_map = r.get("tracks_interp_kind")
     names = []
-    for m, _ in use:
-        for a, *_ in ag[m]:
+    for m, e in use:
+        for item in ag[m]:
+            if not show and _point_hidden(item, agent=item[0] if item else None, t=e, interp_kind_map=ik_map, min_score=min_score):
+                continue
+            a = item[0]
             if a not in names:
                 names.append(a)
     dots = []
     for a in names:
         seq, last = [], None
-        for m, _ in use:
-            p = next(((u, v) for a2, u, v, *_ in ag[m] if a2 == a and 0 <= u <= 1 and 0 <= v <= 1), None)
+        for m, e in use:
+            p = next(
+                (
+                    (item[1], item[2])
+                    for item in ag[m]
+                    if item[0] == a
+                    and 0 <= item[1] <= 1
+                    and 0 <= item[2] <= 1
+                    and (show or not _point_hidden(item, agent=a, t=e, interp_kind_map=ik_map, min_score=min_score))
+                ),
+                None,
+            )
             seq.append(p)
         if sum(1 for p in seq if p) < 2:
             continue
@@ -143,7 +244,16 @@ def pick_round(rows: list[dict], med: dict | None = None) -> dict | None:
     return max(wins, key=lambda c: (min(c[1], 20), str(c[0].get("date") or ""), c[0].get("n") or 0))[0]
 
 
-def motion(rows: list[dict], side: str, calls, walk=None) -> dict | None:
+def motion(
+    rows: list[dict],
+    side: str,
+    calls,
+    walk=None,
+    *,
+    show_low_interp: bool | None = None,
+    min_score: float = 0.62,
+    cfg: dict | None = None,
+) -> dict | None:
     """手のラウンド → 描く駒。実際の 1 ラウンド（勝ったラウンドのうち、いちばん典型的なもの）を描く。
 
     同じ構成のラウンドなら、エージェントごとの典型の立ち位置（medoid）にいちばん近いラウンドを選ぶ。
@@ -156,7 +266,10 @@ def motion(rows: list[dict], side: str, calls, walk=None) -> dict | None:
     if len(comps) == 1 and len(rows) >= 3:
         med = D.agent_tracks({"rows": rows})
     r = pick_round(rows, med)
-    fr = (from_tracks(r) or from_round(r)) if r else None
+    fr = (
+        from_tracks(r, show_low_interp=show_low_interp, min_score=min_score, cfg=cfg)
+        or from_round(r, show_low_interp=show_low_interp, min_score=min_score, cfg=cfg)
+    ) if r else None
     if not fr:
         return None
     for d in fr["dots"]:

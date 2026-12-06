@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 # スポーン間の距離に対する 1 秒あたりの移動の上限（6.75 m/s ÷ 約 95 m ≒ 0.071 に余裕を見て）
 SPEED = 0.10
 # 位置の読み取りの揺れ（アイコン 1 つぶんくらい）
@@ -41,6 +43,7 @@ OVERLAP_PENALTY = 0.10
 ALLY_NEAR = 0.7             # 味方の検出がアイコン直径のこの倍以内なら「重なり」
 LONE_EPS = 1e-6             # 孤立の判定（lone_gap 秒以上）の時刻の差の丸め誤差のゆとり（104.3 − 100.3 = 3.9999… を 4 秒とみる）
 BUILD_EVERY = 5.0           # build() の格子の間隔（秒）の既定（本番の tactics.track_every と同じ）
+MAX_GAP = 12.0              # 補間・開幕補完の最大ギャップ（秒）
 LONE_GRID_MARGIN = 1.0      # 実効 lone_gap の底上げ：格子の間隔 + この秒数（通常の格子の間隔を「孤立」とみない）
 ORIGIN_NEAR = 2.0           # 未確認の跳躍：跳んだ後、元の場所（SLACK×scale のこの倍以内）に検出があれば不採用
 
@@ -319,7 +322,8 @@ def best_chain(dets: list, scale: float, agent: str | None = None, aspect: float
 
 def resample(chain: list[tuple[float, float, float, float]], times: list[float], max_gap: float = 12.0,
              hold: float = 3.0, reach=None, aspect: float = 1.0, tp_times=None, walls=None,
-             lone_times=None, lone_hold: float | None = None
+             lone_times=None, lone_hold: float | None = None,
+             kinds: dict | None = None
              ) -> list[tuple[float, float, float, float, str]]:
     """鎖を times の時刻に並べ直す。[(t, x, y, conf, "det"|"interp"|"tp")]。
     鎖の点から 1 秒以内の時刻はその点（det）、点と点のあいだ（max_gap 秒以内）は直線で補間（interp）、
@@ -355,6 +359,8 @@ def resample(chain: list[tuple[float, float, float, float]], times: list[float],
             else:
                 a = prior[-1]
                 out.append((t, a[1], a[2], round(min(a[3], near[3]) * 0.8, 2), "interp"))
+                if kinds is not None:
+                    kinds[t] = "pre_tp"
             continue
         before = [d for d in chain if d[0] <= t]
         after = [d for d in chain if d[0] >= t]
@@ -364,6 +370,8 @@ def resample(chain: list[tuple[float, float, float, float]], times: list[float],
             if ok:
                 d = min(ok, key=lambda q: abs(t - q[0]))
                 out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
+                if kinds is not None:
+                    kinds[t] = "hold"
             continue
         if before and after:
             a, b = before[-1], after[0]
@@ -371,23 +379,33 @@ def resample(chain: list[tuple[float, float, float, float]], times: list[float],
                 conf = round(min(a[3], b[3]) * 0.8, 2)
                 if reach is not None and _dist(a[1:3], b[1:3], aspect) > reach(b[0] - a[0]):
                     out.append((t, a[1], a[2], conf, "interp"))
+                    if kinds is not None:
+                        kinds[t] = "interp_between"
                     continue
                 w = (t - a[0]) / max(1e-6, b[0] - a[0])
                 if walls is None:
                     out.append((t, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w, conf, "interp"))
+                    if kinds is not None:
+                        kinds[t] = "interp_between"
                     continue
                 if (a[0], b[0]) not in paths:
                     paths[(a[0], b[0])] = _floor_path(walls, a, b, reach, aspect)
                 pl = paths[(a[0], b[0])]
                 x, y = (a[1], a[2]) if pl is None else _point_on(pl, w, aspect)
                 out.append((t, x, y, conf, "interp"))
+                if kinds is not None:
+                    kinds[t] = "interp_between"
             continue
         if before and t - before[-1][0] <= hold_of(before[-1]):
             d = before[-1]
             out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
+            if kinds is not None:
+                kinds[t] = "hold"
         elif after and after[0][0] - t <= hold_of(after[0]):
             d = after[0]
             out.append((t, d[1], d[2], round(d[3] * 0.7, 2), "interp"))
+            if kinds is not None:
+                kinds[t] = "hold"
     return out
 
 
@@ -482,7 +500,8 @@ def _point_on(pl: list, w: float, aspect: float) -> tuple[float, float]:
     return point_on(pl, w, aspect)
 
 
-def drop_outliers(pts: list, reach, aspect: float = 1.0, skip=None, walls=None) -> tuple[list, list[float]]:
+def drop_outliers(pts: list, reach, aspect: float = 1.0, skip=None, walls=None,
+                  kinds: dict | None = None) -> tuple[list, list[float]]:
     """格子に並べた軌跡 [(t, x, y, conf, src)] の、孤立した 1 点の外れ値を前後の中点に置き換える（src は interp）。
     条件：前後の点（並びの隣）が、走って届く距離（reach(後 − 前)）以内なのに、
     その点だけが前・後の両方から、走って届く距離の 2 倍以上離れている。
@@ -505,6 +524,8 @@ def drop_outliers(pts: list, reach, aspect: float = 1.0, skip=None, walls=None) 
                 mx, my = (p0[1], p0[2]) if pl is None else _point_on(pl, 0.5, aspect)
             out[k] = (p[0], mx, my, round(min(p0[3], p1[3]) * 0.8, 2), "interp")
             fixed.append(p[0])
+            if kinds is not None:
+                kinds[p[0]] = "outlier"
     return out, fixed
 
 
@@ -573,10 +594,26 @@ def _anchor_teams(by: dict, start: float, spawns: dict, attack_team: int, aspect
             swapped[k2] = 1
 
 
+def _snap_to_floor(pt: tuple[float, float], walls) -> tuple[float, float]:
+    """点が床の外にあるとき、walls.walk 上で最も近い床画素の中心（正規化座標）へ補正する。"""
+    if walls is None or walls.on_floor(pt):
+        return pt
+    ys, xs = np.nonzero(walls.walk)
+    if not ys.size:
+        return pt
+    px = float(pt[0]) * walls.W
+    py = float(pt[1]) * walls.H
+    d2 = (xs.astype(float) - px) ** 2 + (ys.astype(float) - py) ** 2
+    i = int(np.argmin(d2))
+    return ((float(xs[i]) + 0.5) / walls.W, (float(ys[i]) + 0.5) / walls.H)
+
+
 def _backfill_start(pts: list, times: list[float], start: float, own_sp: tuple[float, float],
-                    reach, aspect: float, walls) -> list:
+                    reach, aspect: float, walls, spawn_window: float = 8.0,
+                    max_gap: float = MAX_GAP, kinds: dict | None = None) -> list:
     """最初の実点より前の格子時刻（0 <= t - start < t_first）をスポーン位置から補完する。
-    既存の hold 点と重なる区間は後方補完側で置き換える。"""
+    既存の hold 点と重なる区間は後方補完側で置き換える。
+    到達不可（pl is None）または dt > max_gap のときは、spawn_window 以内のみスポーン固定で補完する。"""
     if not pts:
         return pts
     first = next((p for p in pts if p[4] != "interp"), pts[0])
@@ -587,26 +624,40 @@ def _backfill_start(pts: list, times: list[float], start: float, own_sp: tuple[f
     fill_ts = [t for t in times if start - 1e-6 <= t < t1 - 1e-6]
     if not fill_ts:
         return pts
+    sp = _snap_to_floor(own_sp, walls)
     conf = round(first[3] * 0.75, 2)
-    if _dist(own_sp, first[1:3], aspect) > reach(dt):
+    if _dist(sp, first[1:3], aspect) > reach(dt):
         pl = None
     elif walls is not None:
-        pl = _floor_path(walls, (start, own_sp[0], own_sp[1]), first, reach, aspect)
+        pl = _floor_path(walls, (start, sp[0], sp[1]), first, reach, aspect)
     else:
-        pl = [own_sp, (first[1], first[2])]
+        pl = [sp, (first[1], first[2])]
+    capped = pl is None or dt > max_gap
+    if capped:
+        fill_ts = [t for t in fill_ts if t - start <= spawn_window + 1e-6]
+        if not fill_ts:
+            return pts
+        pl_use = None
+    else:
+        pl_use = pl
     prefix = []
     for t in fill_ts:
-        if pl is None:
-            x, y = own_sp
+        if pl_use is None:
+            x, y = sp
         else:
             w = (t - start) / dt
             if walls is not None:
-                x, y = _point_on(pl, w, aspect)
+                x, y = _point_on(pl_use, w, aspect)
             else:
-                x = own_sp[0] + (first[1] - own_sp[0]) * w
-                y = own_sp[1] + (first[2] - own_sp[1]) * w
+                x = sp[0] + (first[1] - sp[0]) * w
+                y = sp[1] + (first[2] - sp[1]) * w
         prefix.append((t, x, y, conf, "interp"))
-    rest = [p for p in pts if p[0] >= t1 - 1e-6]
+        if kinds is not None:
+            kinds[t] = "backfill"
+    if capped:
+        rest = [p for p in pts if p[0] >= t1 - 1e-6 or p[0] > start + spawn_window + 1e-6]
+    else:
+        rest = [p for p in pts if p[0] >= t1 - 1e-6]
     return prefix + rest
 
 
@@ -619,8 +670,9 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
           lone_span: float | None = None, early_enemy_sec: float | None = None,
           spawns: dict | None = None, attack_team: int | None = None,
           rescue_missing: bool = False, anchor_teams: bool = False,
-          backfill_start: bool = False, rescued: dict | None = None,
-          swapped: dict | None = None) -> dict:
+          backfill_start: bool = False, spawn_window: float = 8.0,
+          rescued: dict | None = None, swapped: dict | None = None,
+          interp_kind: dict | None = None) -> dict:
     """1 ラウンドぶんの照合結果 [(時刻, agents.match の結果)] から、エージェントごとの軌跡。
     返り値 {(team, agent): [(開始からの秒, x, y, conf, src)]}。src は det / interp / tp（採用した跳躍の着地）。
     deaths: {(team, agent): 死んだ時刻} があれば、その時刻以降の検出は鎖に入れず、格子もそこで切る。
@@ -665,13 +717,15 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
         def reach(dt, _a=key[1]):
             return run_reach(dt, scale, _a)
         lt = lone_points(ch, gap) if use_lone and gap is not None and lone_hold is not None else None
+        kinds: dict | None = {} if interp_kind is not None else None
         pts = resample(ch, ts, reach=reach, aspect=aspect, tp_times=[j["t"] for j in jp], walls=walls,
-                       lone_times=lt, lone_hold=lone_hold if use_lone else None)
+                       lone_times=lt, lone_hold=lone_hold if use_lone else None, kinds=kinds)
         sk = (lambda t, _k=key: skip(_k[0], _k[1], t)) if skip is not None else None
-        pts, fx = drop_outliers(pts, reach, aspect=aspect, skip=sk, walls=walls)
+        pts, fx = drop_outliers(pts, reach, aspect=aspect, skip=sk, walls=walls, kinds=kinds)
         if backfill_start and has_spawns and pts:
             own_sp = spawns["attack"] if key[0] == attack_team else spawns["defense"]
-            pts = _backfill_start(pts, ts, start, own_sp, reach, aspect, walls)
+            pts = _backfill_start(pts, ts, start, own_sp, reach, aspect, walls,
+                                  spawn_window=spawn_window, max_gap=MAX_GAP, kinds=kinds)
         if not pts:
             return False
         if fx and fixed is not None:
@@ -679,6 +733,10 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
         if jp and jumps is not None:
             jumps[key] = [{"t": round(j["t"] - start, 1), "from": [round(v, 4) for v in j["from"]],
                            "to": [round(v, 4) for v in j["to"]], "kind": j["kind"]} for j in jp]
+        if interp_kind is not None and kinds is not None:
+            ks = {round(t - start, 1): kinds[t] for t, _x, _y, _c, s in pts if s == "interp" and t in kinds}
+            if ks:
+                interp_kind[key] = ks
         out[key] = [(round(t - start, 1), round(x, 4), round(y, 4), c, s) for t, x, y, c, s in pts]
         return True
 

@@ -410,6 +410,22 @@ def _draw_raw_frame(frame_bgr: np.ndarray, round_label: str, frame_idx: int) -> 
     return canvas
 
 
+def _is_hidden_low_interp(det: dict[str, Any], *, min_score: float = 0.62) -> bool:
+    """低スコア (< min_score) または補間由来のエージェント検出なら True を返す。"""
+    if (
+        det.get("src") == "interp"
+        or det.get("source") == "interp"
+        or bool(det.get("interp_kind"))
+        or str(det.get("temporal") or "") in ("interp", "overlap_interp", "snap_low", "overlap_snap")
+    ):
+        return True
+    for k in ("score", "face_score"):
+        v = det.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) < float(min_score):
+            return True
+    return False
+
+
 def _draw_annotated_frame(
     frame_bgr: np.ndarray,
     round_label: str,
@@ -420,6 +436,8 @@ def _draw_annotated_frame(
     *,
     barrier_contours: dict[str, list[np.ndarray]] | None = None,
     show_barrier: bool = False,
+    show_low_interp: bool = False,
+    min_score: float = 0.62,
 ) -> np.ndarray:
     """1 フレームにバリア線・スモーク・トラップ/アビリティ・エージェント（ATK/DEF+略称）・ヘッダーバーを描画する。"""
     h, w = frame_bgr.shape[:2]
@@ -466,6 +484,8 @@ def _draw_annotated_frame(
     n_atk = 0
     n_def = 0
     for d in agents:
+        if not show_low_interp and _is_hidden_low_interp(d, min_score=min_score):
+            continue
         cx, cy = int(round(float(d["x"]) * w)), int(round(float(d["y"]) * h))
         side = d.get("side")
         if side == "ATK" or (side is None and d.get("color") == "warm"):
@@ -522,6 +542,8 @@ def render_match_gifs(
     step_frames: int = 2,
     dt_sec: float = 2.0,
     icon_cache_dir: str | Path | None = None,
+    show_low_interp: bool = False,
+    min_score: float = 0.62,
 ) -> dict[str, Any]:
     """1 試合分の `rXX_minimap.gif` を解析し、未解析 GIF・解析付き GIF・左右比較 GIF・JSON・HTML を出力する。"""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -698,6 +720,7 @@ def render_match_gifs(
 
         raw_canvas_list: list[np.ndarray] = []
         ann_canvas_list: list[np.ndarray] = []
+        ann_all_canvas_list: list[np.ndarray] = []
         cmp_canvas_list: list[np.ndarray] = []
         for idx, img in enumerate(frames):
             t_sec = idx * float(dt_sec)
@@ -711,18 +734,35 @@ def render_match_gifs(
                 abilities_per_f[idx],
                 barrier_contours=same_bcnts,
                 show_barrier=(t_sec <= 4.0 and bool(same_bcnts)),
+                show_low_interp=show_low_interp,
+                min_score=min_score,
+            )
+            ann_all_c = _draw_annotated_frame(
+                img,
+                r_label,
+                idx,
+                corr_dots[idx],
+                corr_smokes[idx],
+                abilities_per_f[idx],
+                barrier_contours=same_bcnts,
+                show_barrier=(t_sec <= 4.0 and bool(same_bcnts)),
+                show_low_interp=True,
+                min_score=min_score,
             )
             sep = np.full((ann_c.shape[0], 4, 3), (55, 65, 81), dtype=np.uint8)
             cmp_c = np.hstack([raw_c, sep, ann_c])
             raw_canvas_list.append(img)
             ann_canvas_list.append(ann_c)
+            ann_all_canvas_list.append(ann_all_c)
             cmp_canvas_list.append(cmp_c)
 
         raw_gif = out_dir / f"{r_label.lower()}_raw.gif"
         ann_gif = out_dir / f"{r_label.lower()}_annotated.gif"
+        ann_all_gif = out_dir / f"{r_label.lower()}_annotated_all.gif"
         cmp_gif = out_dir / f"{r_label.lower()}_compare.gif"
         _save_gif(raw_canvas_list, raw_gif, durs)
         _save_gif(ann_canvas_list, ann_gif, durs)
+        _save_gif(ann_all_canvas_list, ann_all_gif, durs)
         _save_gif(cmp_canvas_list, cmp_gif, durs)
 
         avg_ag = round(sum(len(x) for x in corr_dots) / max(1, len(corr_dots)), 1)
@@ -737,6 +777,7 @@ def render_match_gifs(
             "def_roster": def_roster,
             "raw_gif_file": raw_gif.name,
             "gif_file": ann_gif.name,
+            "gif_all_file": ann_all_gif.name,
             "compare_gif_file": cmp_gif.name,
             "n_frames": len(frames),
             "avg_agents": avg_ag,
@@ -752,6 +793,7 @@ def render_match_gifs(
                             "color": d.get("color"),
                             "side": d.get("side"),
                             "agent": d.get("agent") or "",
+                            **{k: d[k] for k in ("score", "src", "interp_kind", "temporal") if d.get(k) is not None},
                         }
                         for d in corr_dots[idx]
                     ],
@@ -789,7 +831,7 @@ def render_match_gifs(
             "<div class='card'>"
             "<div class='pair'>"
             f"<div><div class='cap'>未解析 (Raw)</div><img src='{rm['raw_gif_file']}' loading='lazy'></div>"
-            f"<div><div class='cap'>解析あり (Annotated)</div><img src='{rm['gif_file']}' loading='lazy'></div>"
+            f"<div><div class='cap'>解析あり (Annotated)</div><img class='ann-gif' src='{rm['gif_file']}' data-default-src='{rm['gif_file']}' data-all-src='{rm['gif_all_file']}' loading='lazy'></div>"
             "</div>"
             f"<div class='meta'><b>{rm['round']}</b> ({rm['n_frames']} frames) — "
             f"<a href='{rm['compare_gif_file']}' style='color:#93c5fd'>左右比較GIF</a><br>"
@@ -812,8 +854,14 @@ def render_match_gifs(
         "<span style='color:#2dc3ff'>● 青: 防衛側 (DEF) + エージェント略称</span>"
         "<span style='color:#ffe650'>○ 黄縁: 時系列補完</span>"
         "<span style='color:#1ec8eb'>● 水色円: スモーク (SMK / ≤22s)</span>"
-        "<span style='color:#ff5af0'>◇ 紫菱形: トラップ/アビリティ (TRP)</span></div>"
-        f"<div class='grid'>{''.join(cards_html)}</div></body></html>"
+        "<span style='color:#ff5af0'>◇ 紫菱形: トラップ/アビリティ (TRP)</span>"
+        "<label style='cursor:pointer'><input type='checkbox' id='toggleLowInterp'> 低スコア (&lt;0.62) / 補間点 (interp) も表示</label></div>"
+        f"<div class='grid'>{''.join(cards_html)}</div>"
+        "<script>"
+        "const tgl=document.getElementById('toggleLowInterp');"
+        "if(tgl){tgl.onchange=()=>{const all=tgl.checked;"
+        "document.querySelectorAll('img.ann-gif').forEach(im=>{im.src=all?im.dataset.allSrc:im.dataset.defaultSrc;});};}"
+        "</script></body></html>"
     )
     (out_dir / "index.html").write_text(html, "utf-8")
     return summary
@@ -828,6 +876,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--step-frames", type=int, default=2, help="GIF フレーム間引き間隔")
     ap.add_argument("--dt-sec", type=float, default=2.0, help="時系列補正用の推定フレーム間隔(秒)")
     ap.add_argument("--icon-cache-dir", default=None, help="エージェントアイコン・マップメタのキャッシュディレクトリ")
+    ap.add_argument("--show-low-interp", action="store_true", help="低スコア (< min_score) と補間点も描画する")
+    ap.add_argument("--min-score", type=float, default=0.62, help="低スコア非表示閾値 (既定 0.62)")
     args = ap.parse_args(argv)
 
     rep = render_match_gifs(
@@ -838,6 +888,8 @@ def main(argv: list[str] | None = None) -> int:
         step_frames=args.step_frames,
         dt_sec=args.dt_sec,
         icon_cache_dir=args.icon_cache_dir,
+        show_low_interp=args.show_low_interp,
+        min_score=args.min_score,
     )
     print(json.dumps({k: v for k, v in rep.items() if k != "rounds"}, ensure_ascii=False, indent=2))
     return 0

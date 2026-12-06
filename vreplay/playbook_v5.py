@@ -505,20 +505,109 @@ _ZONE_FALLBACK_UV = {
 }
 
 
-def _positions_at(item: dict, model, e: float) -> list[dict]:
+def _show_low_interp(cfg: dict | None = None, show_low_interp: bool | None = None) -> bool:
+    if show_low_interp is not None:
+        return bool(show_low_interp)
+    return bool(((cfg or {}).get("display") or {}).get("show_low_interp", False))
+
+
+def _is_numeric_conf(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _lookup_interp_kind(interp_kind_map, team_key=None, agent=None, t=None) -> bool:
+    if not interp_kind_map or not isinstance(interp_kind_map, dict):
+        return False
+    t_keys = [t]
+    if t is not None:
+        t_keys.append(str(t))
+        if isinstance(t, (int, float)) and not isinstance(t, bool):
+            rt = round(float(t))
+            t_keys.extend([rt, str(rt), float(rt)])
+    # Case 1: {team_key: {agent: {t: kind}}} or {"team:agent": {t: kind}} or {agent: {t: kind}}
+    candidates = []
+    if team_key is not None and team_key in interp_kind_map and isinstance(interp_kind_map[team_key], dict):
+        candidates.append(interp_kind_map[team_key])
+    candidates.append(interp_kind_map)
+    for m in candidates:
+        if agent is not None:
+            for tk in t_keys:
+                if (agent, tk) in m and m[(agent, tk)]:
+                    return True
+            if team_key is not None:
+                key_candidates = [f"{team_key}:{agent}", agent]
+            else:
+                key_candidates = [
+                    k for k in m
+                    if isinstance(k, str) and (k == agent or k.endswith(f":{agent}"))
+                ]
+            for kc in key_candidates:
+                amap = m.get(kc)
+                if isinstance(amap, dict) and any(amap.get(tk) for tk in t_keys):
+                    return True
+    return False
+
+
+def _is_hidden_track_pt(
+    p,
+    *,
+    team_key=None,
+    agent=None,
+    interp_kind_map=None,
+    min_score: float = 0.62,
+) -> bool:
+    """score < min_score または interp 点なら True を返す（非数値スコアは無視）。"""
+    if isinstance(p, dict):
+        if p.get("src") == "interp" or p.get("source") == "interp" or bool(p.get("interp_kind")):
+            return True
+        if _lookup_interp_kind(interp_kind_map, team_key=team_key, agent=agent, t=p.get("t")):
+            return True
+        for k in ("conf", "score"):
+            v = p.get(k)
+            if _is_numeric_conf(v) and float(v) < float(min_score):
+                return True
+        return False
+    if isinstance(p, (list, tuple)):
+        if len(p) >= 5 and p[4] == "interp":
+            return True
+        if _lookup_interp_kind(interp_kind_map, team_key=team_key, agent=agent, t=(p[0] if len(p) >= 1 else None)):
+            return True
+        if len(p) >= 4 and _is_numeric_conf(p[3]) and float(p[3]) < float(min_score):
+            return True
+    return False
+
+
+def _positions_at(
+    item: dict,
+    model,
+    e: float,
+    *,
+    show_low_interp: bool | None = None,
+    min_score: float = 0.62,
+    cfg: dict | None = None,
+) -> list[dict]:
     """時刻 e（開始からの秒）での自チーム各エージェントの (u, v) を返す（1時刻のみ）。"""
     r = item.get("r") if isinstance(item, dict) and "r" in item else item
+    show = _show_low_interp(cfg, show_low_interp)
+    ik_r = r.get("tracks_interp_kind") if isinstance(r, dict) else None
     pts_out: dict[str, tuple[float, float]] = {}
     # 1. r["tracks"]（deck.records で 0..1 に変換済みの軌跡）
     tr = (r.get("tracks") or {}) if isinstance(r, dict) else {}
+    step1_team = r.get("no") if isinstance(r, dict) and r.get("no") in (1, 2) else None
     if isinstance(tr, dict):
         for ag, seq in tr.items():
             if not ag or ag == "?" or not isinstance(seq, (list, tuple)) or not seq:
                 continue
-            valid = [p for p in seq if isinstance(p, (list, tuple)) and len(p) >= 3]
+            valid = [
+                p for p in seq
+                if isinstance(p, (list, tuple)) and len(p) >= 3
+                and (show or not _is_hidden_track_pt(p, team_key=step1_team, agent=ag, interp_kind_map=ik_r, min_score=min_score))
+            ]
             if not valid:
                 continue
             near = min(valid, key=lambda p: abs(float(p[0]) - e))
+            if not show and abs(float(near[0]) - e) > 4.0:
+                continue
             u, v = float(near[1]), float(near[2])
             if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0 and (u > 0.0 or v > 0.0):
                 pts_out[str(ag)] = (round(u, 4), round(v, 4))
@@ -536,11 +625,21 @@ def _positions_at(item: dict, model, e: float) -> list[dict]:
         rr = _round_dict_of(r)
         norm = P._norm_tracks(P.tracks_of(rr))
         team_no = r.get("no") if r.get("no") in (1, 2) else 1
+        ik_rr = (rr.get("tracks_interp_kind") or (rr.get("tactics") or {}).get("tracks_interp_kind")) if isinstance(rr, dict) else None
+        ik_step3 = ik_rr or ik_r
         ag_map = norm.get(team_no) or norm.get(1) or norm.get(0) or {}
         for idx, (ag, seq) in enumerate(sorted(ag_map.items())):
             if not ag or ag == "?" or ag in pts_out or not seq:
                 continue
-            near = min(seq, key=lambda p: abs(float(p[0]) - e))
+            valid_seq = seq if show else [
+                p for p in seq
+                if not _is_hidden_track_pt(p, team_key=team_no, agent=ag, interp_kind_map=ik_step3, min_score=min_score)
+            ]
+            if not valid_seq:
+                continue
+            near = min(valid_seq, key=lambda p: abs(float(p[0]) - e))
+            if not show and abs(float(near[0]) - e) > 4.0:
+                continue
             u = float(near[1]) if len(near) > 1 else 0.0
             v = float(near[2]) if len(near) > 2 else 0.0
             if (u == 0.0 and v == 0.0) or not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
@@ -579,7 +678,15 @@ def single_time_board(map_name: str, title: str, mark: str, dots: list[dict], si
     return b
 
 
-def build_phase_boards(ctx: dict, item: dict, title: str, slug_prefix: str) -> tuple[str, list[dict]]:
+def build_phase_boards(
+    ctx: dict,
+    item: dict,
+    title: str,
+    slug_prefix: str,
+    *,
+    show_low_interp: bool | None = None,
+    min_score: float = 0.62,
+) -> tuple[str, list[dict]]:
     """代表ラウンドの区間（序盤・中盤・終盤）ごとに1枚1時刻の TactiVal ボード（最大3枚）を作る。
 
     - `board_img` 経路（ボードJSON→本物の TactiVal で画像化）を使う。
@@ -597,10 +704,12 @@ def build_phase_boards(ctx: dict, item: dict, title: str, slug_prefix: str) -> t
 
     cards: list[str] = []
     meta_list: list[dict] = []
+    eff_show = show_low_interp if show_low_interp is not None else ctx.get("show_low_interp")
+    eff_min = min_score if min_score != 0.62 else ctx.get("min_score", 0.62)
     for seg_key, seg_label, e in times:
         clock = BI._lab(e)
         mark = f"{seg_label} {clock}"
-        dots = _positions_at(item, ctx.get("model"), e)
+        dots = _positions_at(item, ctx.get("model"), e, show_low_interp=eff_show, min_score=eff_min, cfg=ctx.get("cfg"))
         b = single_time_board(ctx["map"], title, mark, dots, side, ctx.get("cfg"))
         b_fn = f"{slug_prefix}_{seg_key}.tactival.json"
         b_path = boards_dir / b_fn
@@ -720,7 +829,13 @@ def gif_source(ctx: dict, gif_rel: str) -> str | None:
     return (ctx.get("_gif_source") or {}).get(gif_rel)
 
 
-def _ensure_play_gif(ctx: dict, item: dict) -> str:
+def _ensure_play_gif(
+    ctx: dict,
+    item: dict,
+    *,
+    show_low_interp: bool | None = None,
+    min_score: float = 0.62,
+) -> str:
     """実プレイ例（代表ラウンド）のアニメーション GIF を `<out>/gifs/` に用意し、相対パスを返す。
 
     試合映像のミニマップ GIF（日次パイプラインが Drive の試合フォルダに置き、Notion に載せているもの）が
@@ -778,10 +893,12 @@ def _ensure_play_gif(ctx: dict, item: dict) -> str:
     side = r.get("side") or ATTACK
     col_fill = (255, 70, 85) if side == ATTACK else (46, 196, 182)
     pil_frames: list[Image.Image] = []
+    eff_show = show_low_interp if show_low_interp is not None else ctx.get("show_low_interp")
+    eff_min = min_score if min_score != 0.62 else ctx.get("min_score", 0.62)
     for e in es:
         im = base_im.copy()
         dr = ImageDraw.Draw(im)
-        dots = _positions_at(item, ctx.get("model"), e)
+        dots = _positions_at(item, ctx.get("model"), e, show_low_interp=eff_show, min_score=eff_min, cfg=ctx.get("cfg"))
         for d in dots:
             u, v_coord = d["xy"][0]
             vx, vy = MF.to_view(u, v_coord, k_rot)
@@ -2385,7 +2502,16 @@ figure{margin:0}
     return _bump_css(D.CSS + MF.CSS + v5)
 
 
-def generate(reports: list[dict], map_name: str, out, cfg: dict, log=print) -> Path:
+def generate(
+    reports: list[dict],
+    map_name: str,
+    out,
+    cfg: dict,
+    log=print,
+    *,
+    show_low_interp: bool | None = None,
+    min_score: float = 0.62,
+) -> Path:
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     _seed_cache(cfg, out, log)
@@ -2417,7 +2543,8 @@ def generate(reports: list[dict], map_name: str, out, cfg: dict, log=print) -> P
     base_items = _items_for(base_rounds, allr, ctx0["model"], ranks=ranks)
     base_stat = comp_stats(base_rounds, base_items)
     ctx = {**ctx0, "map": map_name, "out": out, "base_rounds": base_rounds, "base_items": base_items,
-            "unknown": unknown, "css": _css(), "asset_roots": roots}
+            "unknown": unknown, "css": _css(), "asset_roots": roots,
+            "show_low_interp": show_low_interp, "min_score": min_score}
     log(f"  実プレイ GIF の探し先: {', '.join(str(x) for x in roots) or '（なし・軌跡から作図）'}")
 
     pages, skipped, page_meta = [], [], []
