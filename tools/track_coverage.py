@@ -13,10 +13,16 @@ import argparse
 import inspect
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
 import yaml
+
+try:
+    from scipy.optimize import linear_sum_assignment as _linear_sum_assignment
+except ImportError:  # pragma: no cover
+    _linear_sum_assignment = None
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -406,6 +412,288 @@ def _print_causes_table(cond: str, overall: dict, per_map: dict[str, dict]) -> N
               f"{c['other']:>6} {c['unknown']:>5}")
 
 
+def _norm_agent_name(agent: str | None) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(agent or "").lower())
+
+
+def wilson_ci(k: int, n: int, z: float = 1.959963984540054) -> dict:
+    """二項比率 k/n の Wilson 95% 信頼区間を返す。"""
+    if n <= 0:
+        return {
+            "k": int(k),
+            "n": int(n),
+            "rate": 0.0,
+            "pct": 0.0,
+            "ci_low": 0.0,
+            "ci_high": 0.0,
+            "ci_low_pct": 0.0,
+            "ci_high_pct": 0.0,
+            "half_width_pt": 0.0,
+        }
+    p = k / n
+    z2_n = (z * z) / n
+    denom = 1.0 + z2_n
+    center = (p + z2_n / 2.0) / denom
+    margin = (z * math.sqrt((p * (1.0 - p) + z2_n / 4.0) / n)) / denom
+    lo = max(0.0, center - margin)
+    hi = min(1.0, center + margin)
+    return {
+        "k": int(k),
+        "n": int(n),
+        "rate": round(p, 6),
+        "pct": round(100.0 * p, 2),
+        "ci_low": round(lo, 6),
+        "ci_high": round(hi, 6),
+        "ci_low_pct": round(100.0 * lo, 2),
+        "ci_high_pct": round(100.0 * hi, 2),
+        "half_width_pt": round(50.0 * (hi - lo), 2),
+    }
+
+
+def match_localized(gt_pts: list[dict], pred_pts: list[dict], tol: float) -> dict:
+    """1フレーム内の GT 点と予測点を Pass1(ID一致最小総距離) + Pass2(位置一致swap) で照合する。"""
+    matched_g: set[int] = set()
+    matched_p: set[int] = set()
+    tp_pairs: list[tuple[int, int, float]] = []
+
+    gt_groups: dict[tuple[int, str], list[int]] = {}
+    for gi, g in enumerate(gt_pts):
+        gt_groups.setdefault((int(g["team"]), _norm_agent_name(g.get("agent"))), []).append(gi)
+    pred_groups: dict[tuple[int, str], list[int]] = {}
+    for pj, p in enumerate(pred_pts):
+        pred_groups.setdefault((int(p["team"]), _norm_agent_name(p.get("agent"))), []).append(pj)
+
+    for key, g_idxs in gt_groups.items():
+        p_idxs = pred_groups.get(key)
+        if not p_idxs:
+            continue
+        if len(g_idxs) == 1 and len(p_idxs) == 1:
+            gi, pj = g_idxs[0], p_idxs[0]
+            d = math.hypot(float(gt_pts[gi]["x"]) - float(pred_pts[pj]["x"]),
+                           float(gt_pts[gi]["y"]) - float(pred_pts[pj]["y"]))
+            if d <= tol:
+                tp_pairs.append((gi, pj, d))
+                matched_g.add(gi)
+                matched_p.add(pj)
+            continue
+
+        if _linear_sum_assignment is not None:
+            big = 1e9
+            cost: list[list[float]] = []
+            dists: list[list[float]] = []
+            has_valid = False
+            for gi in g_idxs:
+                gx, gy = float(gt_pts[gi]["x"]), float(gt_pts[gi]["y"])
+                c_row: list[float] = []
+                d_row: list[float] = []
+                for pj in p_idxs:
+                    d = math.hypot(gx - float(pred_pts[pj]["x"]), gy - float(pred_pts[pj]["y"]))
+                    d_row.append(d)
+                    if d <= tol:
+                        c_row.append(d)
+                        has_valid = True
+                    else:
+                        c_row.append(big)
+                cost.append(c_row)
+                dists.append(d_row)
+            if has_valid:
+                row_ind, col_ind = _linear_sum_assignment(cost)
+                for r, c in zip(row_ind, col_ind):
+                    d = dists[int(r)][int(c)]
+                    if d <= tol:
+                        gi = g_idxs[int(r)]
+                        pj = p_idxs[int(c)]
+                        tp_pairs.append((gi, pj, d))
+                        matched_g.add(gi)
+                        matched_p.add(pj)
+        else:
+            cands = []
+            for gi in g_idxs:
+                gx, gy = float(gt_pts[gi]["x"]), float(gt_pts[gi]["y"])
+                for pj in p_idxs:
+                    d = math.hypot(gx - float(pred_pts[pj]["x"]), gy - float(pred_pts[pj]["y"]))
+                    if d <= tol:
+                        cands.append((d, gi, pj))
+            cands.sort()
+            for d, gi, pj in cands:
+                if gi not in matched_g and pj not in matched_p:
+                    tp_pairs.append((gi, pj, d))
+                    matched_g.add(gi)
+                    matched_p.add(pj)
+
+    tp_pairs.sort(key=lambda x: (x[0], x[1]))
+
+    swap_cands: list[tuple[float, int, int]] = []
+    for gi, g in enumerate(gt_pts):
+        if gi in matched_g:
+            continue
+        gx, gy = float(g["x"]), float(g["y"])
+        for pj, p in enumerate(pred_pts):
+            if pj in matched_p:
+                continue
+            d = math.hypot(gx - float(p["x"]), gy - float(p["y"]))
+            if d <= tol:
+                swap_cands.append((d, gi, pj))
+    swap_cands.sort()
+
+    swap_pairs: list[tuple[int, int, float]] = []
+    for d, gi, pj in swap_cands:
+        if gi not in matched_g and pj not in matched_p:
+            swap_pairs.append((gi, pj, d))
+            matched_g.add(gi)
+            matched_p.add(pj)
+
+    fn_idx = [gi for gi in range(len(gt_pts)) if gi not in matched_g]
+    fp_idx = [pj for pj in range(len(pred_pts)) if pj not in matched_p]
+    return {"tp": tp_pairs, "swap": swap_pairs, "fn": fn_idx, "fp": fp_idx}
+
+
+def _new_loc_counts() -> dict[str, int]:
+    return {"n_gt": 0, "n_pred": 0, "tp": 0, "swap": 0, "fn": 0, "fp": 0}
+
+
+def _summarize_loc_counts(c: dict[str, int]) -> dict:
+    tp = c["tp"]
+    swap = c["swap"]
+    n_gt = c["n_gt"]
+    n_pred = c["n_pred"]
+    return {
+        "counts": dict(c),
+        "correctly_localized_recall": wilson_ci(tp, n_gt),
+        "correctly_localized_precision": wilson_ci(tp, n_pred),
+        "pos_recall": wilson_ci(tp + swap, n_gt),
+        "pos_precision": wilson_ci(tp + swap, n_pred),
+    }
+
+
+def evaluate_localized(
+    gt_frames: list[dict],
+    pred_by_key: dict[tuple[str, int, int], list[dict]],
+    icon_frac_by_map: dict[str, float] | float,
+    *,
+    tol_d: float = 1.0,
+    valid_by_key: dict[tuple[str, int, int], bool] | None = None,
+    exclude_invalid: bool = False,
+    confirmed_only: bool = False,
+    require_in_valid: bool = False,
+) -> dict:
+    """GT フレーム群に対して新KPI（正しく位置づけられた率）と位置 P/R を集計する。"""
+    overall = _new_loc_counts()
+    per_map_counts: dict[str, dict[str, int]] = {}
+    per_map_frames: dict[str, int] = {}
+    frames_evaluated = 0
+    frames_confirmed = 0
+    frames_unconfirmed_skipped = 0
+    frames_invalid_excluded = 0
+    frames_missing_in_data = 0
+
+    for fr in gt_frames:
+        is_confirmed = fr.get("is_human_confirmed") is True
+        if confirmed_only and not is_confirmed:
+            frames_unconfirmed_skipped += 1
+            continue
+        map_name = str(fr.get("map", "")).lower()
+        k = (map_name, int(fr["round"]), int(round(float(fr["t"]))))
+        if require_in_valid and valid_by_key is not None and k not in valid_by_key:
+            frames_missing_in_data += 1
+            continue
+        if exclude_invalid and valid_by_key is not None and valid_by_key.get(k) is False:
+            frames_invalid_excluded += 1
+            continue
+
+        frames_evaluated += 1
+        if is_confirmed:
+            frames_confirmed += 1
+
+        if isinstance(icon_frac_by_map, dict):
+            raw_if = icon_frac_by_map.get(map_name)
+            if raw_if is None:
+                raw_if = fr.get("icon_frac")
+            icon_frac = 0.058 if raw_if is None else float(raw_if)
+        else:
+            icon_frac = float(icon_frac_by_map)
+        tol = float(tol_d) * icon_frac
+
+        gt_pts = fr.get("players") or []
+        pred_pts = pred_by_key.get(k) or []
+        res = match_localized(gt_pts, pred_pts, tol)
+
+        mc = per_map_counts.setdefault(map_name, _new_loc_counts())
+        per_map_frames[map_name] = per_map_frames.get(map_name, 0) + 1
+
+        inc = {
+            "n_gt": len(gt_pts),
+            "n_pred": len(pred_pts),
+            "tp": len(res["tp"]),
+            "swap": len(res["swap"]),
+            "fn": len(res["fn"]),
+            "fp": len(res["fp"]),
+        }
+        for key, val in inc.items():
+            overall[key] += val
+            mc[key] += val
+
+    per_map_out = {
+        m: {"frames": per_map_frames[m], **_summarize_loc_counts(per_map_counts[m])}
+        for m in sorted(per_map_counts)
+    }
+    return {
+        "tol_d": float(tol_d),
+        "confirmed_only": bool(confirmed_only),
+        "frames_total": len(gt_frames),
+        "frames_evaluated": frames_evaluated,
+        "frames_confirmed": frames_confirmed,
+        "frames_unconfirmed_skipped": frames_unconfirmed_skipped,
+        "frames_invalid_excluded": frames_invalid_excluded,
+        "frames_missing_in_data": frames_missing_in_data,
+        **_summarize_loc_counts(overall),
+        "per_map": per_map_out,
+    }
+
+
+def _collect_trk_preds(pred_by_key: dict[tuple[str, int, int], list[dict]],
+                       map_name: str, rnum: int, trk: dict) -> None:
+    for (team, agent), pts in (trk or {}).items():
+        for p in pts or []:
+            k = (map_name, int(rnum), int(round(float(p[0]))))
+            pred_by_key.setdefault(k, []).append({
+                "team": int(team),
+                "agent": agent,
+                "x": float(p[1]),
+                "y": float(p[2]),
+                "score": float(p[3]) if len(p) > 3 and p[3] is not None else 0.0,
+                "source": p[4] if len(p) > 4 else "det",
+            })
+
+
+def _fmt_ci_pct(ci: dict) -> str:
+    return f"{ci['pct']:.2f}±{ci['half_width_pt']:.2f}"
+
+
+def _print_localized_table(localized_results: dict[str, dict]) -> None:
+    if not localized_results:
+        return
+    first = next(iter(localized_results.values()))
+    tol_d = first.get("tol_d", 1.0)
+    conf_only = first.get("confirmed_only", False)
+    missing = first.get("frames_missing_in_data", 0)
+    extra = f" skipped_out_of_data={missing}" if missing > 0 else ""
+    print(f"\n[localized: tol={tol_d:g}D confirmed_only={conf_only}{extra}]")
+    hdr = (f"{'condition':<18} {'CL-Recall%(±CI)':>16} {'CL-Prec%(±CI)':>16} "
+           f"{'Pos-R%':>7} {'Pos-P%':>7} {'n_gt':>6} {'n_pred':>6} {'conf/eval':>10}")
+    print(hdr)
+    print("-" * len(hdr))
+    for name, res in localized_results.items():
+        c = res["counts"]
+        clr = _fmt_ci_pct(res["correctly_localized_recall"])
+        clp = _fmt_ci_pct(res["correctly_localized_precision"])
+        pr = f"{res['pos_recall']['pct']:.2f}%"
+        pp = f"{res['pos_precision']['pct']:.2f}%"
+        fe = f"{res['frames_confirmed']}/{res['frames_evaluated']}"
+        print(f"{name:<18} {clr:>16} {clp:>16} {pr:>7} {pp:>7} "
+              f"{c['n_gt']:>6} {c['n_pred']:>6} {fe:>10}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=r"C:\Users\Aokki\trackr1\data")
@@ -418,8 +706,16 @@ def main() -> None:
     ap.add_argument("--causes", action="store_true")
     ap.add_argument("--cause-condition", default="new(config)")
     ap.add_argument("--crosstab", action="store_true")
+    ap.add_argument("--gt")
+    ap.add_argument("--gt-tol-d", type=float, default=1.0)
+    ap.add_argument("--gt-confirmed-only", action="store_true")
     ap.add_argument("--json")
     a = ap.parse_args()
+
+    gt_frames: list[dict] | None = None
+    if a.gt:
+        raw_gt = json.loads(Path(a.gt).read_text("utf-8"))
+        gt_frames = raw_gt["frames"] if isinstance(raw_gt, dict) and "frames" in raw_gt else raw_gt
 
     cfg = yaml.safe_load(Path(a.config).read_text("utf-8")) or {}
     tk = TT._track_params(cfg)
@@ -454,6 +750,11 @@ def main() -> None:
     cause_stats = _new_cause_stats() if a.causes else None
     per_map_causes: dict[str, dict] = {}
     all_frames: list[dict] = []
+    preds_by_cond: dict[str, dict[tuple[str, int, int], list[dict]]] = (
+        {name: {} for name in stats} if gt_frames is not None else {}
+    )
+    valid_by_key: dict[tuple[str, int, int], bool] = {}
+    icon_frac_by_map: dict[str, float] = {}
 
     data_root = Path(a.data)
     icons_root = Path(a.map_icons) if a.map_icons else None
@@ -466,6 +767,8 @@ def main() -> None:
         scale = TT.spawn_scale(placed, TM_TOOL.ASPECT)
         spawns = TM_TOOL.spawns_of(placed)
         icon_frac = det.get("icon_frac")
+        if gt_frames is not None:
+            icon_frac_by_map[m] = float(icon_frac) if icon_frac is not None else 0.058
         icon_path = icons_root / f"{m}.png" if icons_root else None
         bg_path = mdir / "background.png"
         walls = None
@@ -491,6 +794,9 @@ def main() -> None:
                 for f in frames
                 if f.get("valid") is False
             }
+            if gt_frames is not None:
+                for f in frames:
+                    valid_by_key[(m, rnum, int(round(float(f["t"]))))] = (f.get("valid") is not False)
             ctx = TM_TOOL.context(rep, rnum)
             sk = (m, rnum, rep.get("team1"), rep.get("team2"))
             saved_trk = saved_idx.get(sk) if saved_idx else None
@@ -500,6 +806,8 @@ def main() -> None:
                 swp_d: dict = {}
                 trk = _build_round(mod, frames, ctx, scale, icon_frac, spawns, walls, tk,
                                    new_flags=flags, rescued=res_d, swapped=swp_d)
+                if gt_frames is not None:
+                    _collect_trk_preds(preds_by_cond[name], m, rnum, trk)
                 _score_round(stats[name], trk, players, ctx["deaths"], invalid_ts=invalid_ts)
                 _score_round(per_map[m][name], trk, players, ctx["deaths"], invalid_ts=invalid_ts)
                 stats[name]["rescued"] += len(res_d)
@@ -514,6 +822,8 @@ def main() -> None:
                     _score_causes_round(cause_stats, trk, saved_trk, frames, players, ctx["deaths"], icon_frac, invalid_ts=invalid_ts)
                     _score_causes_round(per_map_causes[m], trk, saved_trk, frames, players, ctx["deaths"], icon_frac, invalid_ts=invalid_ts)
             if saved_idx and sk in saved_idx:
+                if gt_frames is not None:
+                    _collect_trk_preds(preds_by_cond["saved"], m, rnum, saved_idx[sk])
                 _score_round(stats["saved"], saved_idx[sk], players, ctx["deaths"], invalid_ts=invalid_ts)
                 _score_round(per_map[m]["saved"], saved_idx[sk], players, ctx["deaths"], invalid_ts=invalid_ts)
                 if a.visible:
@@ -531,6 +841,22 @@ def main() -> None:
     crosstab = summarize_crosstab(all_frames) if a.crosstab else None
     if crosstab is not None:
         _print_crosstab(crosstab)
+    localized_results: dict[str, dict] | None = None
+    if gt_frames is not None:
+        localized_results = {
+            name: evaluate_localized(
+                gt_frames,
+                preds_by_cond[name],
+                icon_frac_by_map,
+                tol_d=a.gt_tol_d,
+                valid_by_key=valid_by_key,
+                exclude_invalid=True,
+                confirmed_only=a.gt_confirmed_only,
+                require_in_valid=True,
+            )
+            for name in stats
+        }
+        _print_localized_table(localized_results)
     if a.json:
         out: dict = {"rounds": n_rounds, "overall": stats, "per_map": per_map}
         if a.causes and cause_stats is not None:
@@ -541,6 +867,8 @@ def main() -> None:
             }
         if crosstab is not None:
             out["crosstab"] = crosstab
+        if localized_results is not None:
+            out["localized"] = localized_results
         Path(a.json).write_text(json.dumps(out, ensure_ascii=False, indent=2), "utf-8")
 
 
