@@ -30,9 +30,9 @@ def test_default_yaml_stage3a_wiring_and_enabled():
     tk = TT._track_params(cfg)
 
     # 2026-12-07 test_sealed判定合格で yolo/keep_unidentified/roster_snap を有効化
-    # spike_guard / soft_rim_color は既定 OFF 維持
+    # spike_guard はプリセット既定 ON、soft_rim_color は既定 OFF 維持
     assert am["yolo_enabled"] is True
-    assert am["spike_guard"] is False
+    assert am["spike_guard"] is True
     assert am["keep_unidentified"] is True
     assert am["soft_rim_color"] is False
     assert tk["roster_snap"] is True
