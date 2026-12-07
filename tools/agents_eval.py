@@ -45,7 +45,10 @@ PARAM_KEYS = ("thr", "margin", "crowded_margin", "min_face_std",
               "cap_over", "gray_crowded",
             "fs_point", "fs_margin", "gray_w", "self_norm", "exclusive_dist", "neg_diff",
             "yolo_enabled", "yolo_mode", "yolo_conf", "yolo_iou",
-            "yolo_merge_dist", "yolo_model_path", "yolo_face_search", "yolo_trust_cand")
+            "yolo_merge_dist", "yolo_model_path", "yolo_face_search", "yolo_trust_cand",
+            "yolo_ability_conf", "yolo_ability_dist", "yolo_ability_max_score", "spike_guard",
+            "yolo_crowded_only", "yolo_rescue_conf", "yolo_rescue_thr", "yolo_rescue_margin",
+            "yolo_rescue_std", "yolo_hi_margin_conf", "yolo_hi_margin", "yolo_hi_score")
 COLORS = ("warm", "cool", "yellow")
 # 見落としの理由。前の 5 つは捨てた候補の理由、後ろは候補が出なかった理由。
 MISS_REASONS = ("filled", "flat", "margin", "thr", "cap",

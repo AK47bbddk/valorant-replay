@@ -852,7 +852,7 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
         e += every
 
     def finalize(key, ch, jp, cut, use_lone):
-        ts = [t for t in times if cut is None or t <= cut]
+        ts = [t for t in times if cut is None or t < cut]
 
         def reach(dt, _a=key[1]):
             return run_reach(dt, scale, _a)
@@ -935,7 +935,7 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
         for key in by:
             if key not in out and key not in unknown_reasons:
                 cut = (deaths or {}).get(key)
-                ts = [t for t in times if cut is None or t <= cut]
+                ts = [t for t in times if cut is None or t < cut]
                 if ts:
                     unknown_reasons[key] = {round(t - start, 1): "no_valid_chain" for t in ts}
     return out

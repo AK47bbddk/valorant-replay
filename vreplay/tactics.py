@@ -1554,7 +1554,10 @@ def _agent_match_params(cfg: dict) -> dict:
             "static_diff", "static_max_score", "spawn_radius",
             "mpass2_min_score", "mpass2_reject_worse",
             "yolo_enabled", "yolo_mode", "yolo_conf", "yolo_iou",
-            "yolo_merge_dist", "yolo_model_path", "yolo_face_search", "yolo_trust_cand")
+            "yolo_merge_dist", "yolo_model_path", "yolo_face_search", "yolo_trust_cand",
+            "yolo_ability_conf", "yolo_ability_dist", "yolo_ability_max_score", "spike_guard",
+            "yolo_crowded_only", "yolo_rescue_conf", "yolo_rescue_thr", "yolo_rescue_margin",
+            "yolo_rescue_std", "yolo_hi_margin_conf", "yolo_hi_margin", "yolo_hi_score")
     return {k: am[k] for k in keys if k in am}
 
 
