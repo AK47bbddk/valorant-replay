@@ -177,6 +177,14 @@ tactics:
                              # 顔の score + neg_diff 以上なら設置物として落とす（null で切）
     mpass2_min_score: 0.62   # accuracy-stage1-r1：2周目無競合スコア下限（0.62+reject_worse で dev130 Track CL-P 86.35%→87.01%・H43不変）
     mpass2_reject_worse: true  # margin_exclusive 2周目で除外候補より劣る割当を拒否
+    yolo_enabled: false      # accuracy-stage2-r1：ONNX 位置検出器（minimap_yolo_640.onnx）を前段に接続するか（既定 OFF）
+    yolo_mode: "yolo_only"   # "yolo_only"（YOLO 位置候補のみ）| "union"（YOLO＋テンプレート find_icons の和集合）
+    yolo_conf: 0.25          # YOLO agent クラスの信頼度下限
+    yolo_iou: 0.45           # YOLO NMS IoU 閾値
+    yolo_merge_dist: 0.45    # union モードでテンプレート候補と重複統合する距離（アイコン直径 D の比）
+    yolo_model_path: null    # ONNX ファイルの明示パス（null なら VREPLAY_YOLO_ONNX → 既定候補を探索）
+    yolo_face_search: true   # yolo_only モードで face_search（全画面顔照合）を併用するか
+    yolo_trust_cand: false   # true で YOLO 由来候補の filled/flat 除外をスキップ（比較用。既定 false）
   # 時系列の照合前の統合（recall4 第4手）：同じラウンドの前後 window 秒で点が strong 以上の検出を prior にし、
   # 近くの候補の点に bonus を足して照合し直す（search なら見失った位置の周りを thr−relax で探し直す）。
   # 照合をもう 1 回やるので、prior のあるフレームの照合時間が約 2 倍。評価の結果は PROMPT.md
