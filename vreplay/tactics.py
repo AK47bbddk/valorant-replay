@@ -1273,6 +1273,7 @@ def _face_warm_by_half(cfg: dict, keep: dict, keep_trk: dict, agent_teams: dict 
     from . import agents as AG
 
     am = _agent_match_params(cfg)
+    am["icon_cls_enabled"] = False
     neg_icons = AG.load_neg_icons() if am.get("neg_diff") is not None else None
     out: dict[int, tuple[bool | None, str]] = {}
 
@@ -1561,7 +1562,10 @@ def _agent_match_params(cfg: dict) -> dict:
             "yolo_ability_conf", "yolo_ability_dist", "yolo_ability_max_score", "spike_guard",
             "yolo_crowded_only", "yolo_rescue_conf", "yolo_rescue_thr", "yolo_rescue_margin",
             "yolo_rescue_std", "yolo_hi_margin_conf", "yolo_hi_margin", "yolo_hi_score",
-            "keep_unidentified", "yolo_unid_conf", "soft_rim_color", "soft_rim_penalty")
+            "keep_unidentified", "yolo_unid_conf", "soft_rim_color", "soft_rim_penalty",
+            "icon_cls_enabled", "icon_cls_mode", "icon_cls_model_path", "icon_cls_weight",
+            "icon_cls_temperature", "icon_cls_yolo_only", "icon_cls_min_yolo_conf",
+            "icon_cls_min_tmpl", "icon_cls_min_prob")
     return {k: am[k] for k in keys if k in am}
 
 

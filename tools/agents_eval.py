@@ -49,7 +49,10 @@ PARAM_KEYS = ("thr", "margin", "crowded_margin", "min_face_std",
             "yolo_ability_conf", "yolo_ability_dist", "yolo_ability_max_score", "spike_guard",
             "yolo_crowded_only", "yolo_rescue_conf", "yolo_rescue_thr", "yolo_rescue_margin",
             "yolo_rescue_std", "yolo_hi_margin_conf", "yolo_hi_margin", "yolo_hi_score",
-            "keep_unidentified", "yolo_unid_conf", "soft_rim_color", "soft_rim_penalty")
+            "keep_unidentified", "yolo_unid_conf", "soft_rim_color", "soft_rim_penalty",
+            "icon_cls_enabled", "icon_cls_mode", "icon_cls_model_path", "icon_cls_weight",
+            "icon_cls_temperature", "icon_cls_yolo_only", "icon_cls_min_yolo_conf",
+            "icon_cls_min_tmpl", "icon_cls_min_prob")
 COLORS = ("warm", "cool", "yellow")
 # 見落としの理由。前の 5 つは捨てた候補の理由、後ろは候補が出なかった理由。
 MISS_REASONS = ("filled", "flat", "margin", "thr", "cap",

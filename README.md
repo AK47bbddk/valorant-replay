@@ -516,7 +516,8 @@ cycles:
 `tactics.match_dump: 1` で照合の生の結果を `_tactics/agents_dump/match_dump.json` に書き出せます（軌跡の指標は `vreplay/track_metrics.py`）。
 ONNX 位置検出器の接続（`tactics.yolo_enabled`）は、test_sealed 事前登録4基準の合格（5秒格子 CL-R 72.35%→83.60%、CL-P 95.80%→97.08%、whole 61→56、1マップ約4分35秒）を受け、2026-12-07に既定 `true`（有効）へ切り替え、同日に評価プリセット全体（`yolo_mode: "union"`、`yolo_conf: 0.15`、`margin_pair: true`、`spike_guard: true`）を既定にしました。
 ID 未確定位置点の保持（`tactics.agent_match.keep_unidentified`）とロスター拘束スナップ（`tactics.track.roster_snap`）も既定 `true` で有効化しています（縁色ソフト化 `soft_rim_color` は既定 `false` のまま）。採用基準は合格（5 秒格子 CL-R 77.82%→81.16%、CL-P 91.32%→91.38%）で、有効化判定の詳細は `docs/tasks/accuracy-enable-check.md` を参照してください。
-顔照合のID取り違え対策として、軽量アイコン分類器（30クラス＋ロスターマスク）の素材整備・疑似データ生成・学習／評価スクリプトも追加しました（段階3b-1／3b-2）。単体評価はGo判定で、条件付きID正解率は顔照合75.37%→分類器との融合89.22%でした。本線への接続はまだで既定OFF（現行の挙動は不変）、ONNXモデルはリポジトリ外に置きます。段階3b-3で顔照合スコアへの融合として統合する予定です。詳細は `docs/tasks/accuracy-stage3b-1.md`・`docs/tasks/accuracy-stage3b-2.md` を参照してください。
+顔照合のID取り違え対策として、軽量アイコン分類器（30クラス＋ロスターマスク）の素材整備・疑似データ生成・学習／評価スクリプトも追加しました（段階3b-1／3b-2。単体評価はGo判定で、条件付きID正解率は顔照合75.37%→分類器との融合89.22%、ONNXモデルはリポジトリ外配置。詳細は `docs/tasks/accuracy-stage3b-1.md`・`docs/tasks/accuracy-stage3b-2.md`）。
+段階 3b-3 ではこの 30 クラス軽量アイコン分類器 ONNX を `tactics.agent_match.icon_cls_enabled`（既定 `true`）で本線へ融合統合しました（ONNX はリポジトリ外に配置し、無効時・未配置時は現行挙動へ完全復帰します）。`dev130` 本番既定比較（`w=0.30`）では 5 秒格子 CL-R `80.72%→82.22%`（表示丸め差 `+1.50pt`／厳密差 `+1.4965pt`）、CL-P `91.24%→91.48%`、H43 劣化なし（Raw `88.75→89.38%` / Track `88.10→90.48%`）でしたが、事前固定基準（厳密 `+1.5000pt` 以上）に対し境界未達のため厳密判定では不採用でしたが、全指標で退行なく改善しているため2026-12-08に青木判断で既定 `true` へ有効化しました（ONNX未配置時は現行挙動へ自動復帰するため、実効にはONNXの配置が必要です）（詳細は `docs/tasks/accuracy-stage3b-3.md`）。
 `tactics.track_every`（0 で止める）・`tactics.snap_every`・`video.minimap_quality` で変えられます。
 
 ### スクリムの動画
