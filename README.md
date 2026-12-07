@@ -516,6 +516,7 @@ cycles:
 `tactics.match_dump: 1` で照合の生の結果を `_tactics/agents_dump/match_dump.json` に書き出せます（軌跡の指標は `vreplay/track_metrics.py`）。
 ONNX 位置検出器の接続（`tactics.yolo_enabled`）は、test_sealed 事前登録4基準の合格（5秒格子 CL-R 72.35%→83.60%、CL-P 95.80%→97.08%、whole 61→56、1マップ約4分35秒）を受け、2026-12-07に既定 `true`（有効）へ切り替えました。設置物・死亡マーカー除外ガード（`spike_guard`）は既定 `false` のままです。
 ID 未確定位置点の保持（`tactics.agent_match.keep_unidentified`）とロスター拘束スナップ（`tactics.track.roster_snap`）も既定 `true` で有効化しています（縁色ソフト化 `soft_rim_color` は既定 `false` のまま）。採用基準は合格（5 秒格子 CL-R 77.82%→81.16%、CL-P 91.32%→91.38%）で、有効化判定の詳細は `docs/tasks/accuracy-enable-check.md` を参照してください。
+顔照合のID取り違え対策として、軽量アイコン分類器（30クラス＋ロスターマスク）の素材整備・疑似データ生成・学習／評価スクリプトも追加しました（段階3b-1／3b-2）。単体評価はGo判定で、条件付きID正解率は顔照合75.37%→分類器との融合89.22%でした。本線への接続はまだで既定OFF（現行の挙動は不変）、ONNXモデルはリポジトリ外に置きます。段階3b-3で顔照合スコアへの融合として統合する予定です。詳細は `docs/tasks/accuracy-stage3b-1.md`・`docs/tasks/accuracy-stage3b-2.md` を参照してください。
 `tactics.track_every`（0 で止める）・`tactics.snap_every`・`video.minimap_quality` で変えられます。
 
 ### スクリムの動画
