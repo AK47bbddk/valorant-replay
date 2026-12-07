@@ -1,0 +1,72 @@
+{
+  "real": {
+    "D_px_by_map(icon_frac*304)": {
+      "haven": 10.93,
+      "lotus": 10.93,
+      "split": 10.93,
+      "sunset": 12.99
+    },
+    "dev130_players_by_map": {
+      "split": 349,
+      "haven": 334,
+      "lotus": 289,
+      "sunset": 164
+    },
+    "D_mean_weighted_by_players": 11.23,
+    "ring_counts_clear_773": {
+      "cool": 416,
+      "warm": 327,
+      "yellow": 30
+    },
+    "yellow_frac": 0.0388
+  },
+  "new_synth_3b2": {
+    "n": 600,
+    "diameter_mean": 12.49,
+    "diameter_hist": {
+      "10": 89,
+      "11": 114,
+      "12": 106,
+      "13": 93,
+      "14": 99,
+      "15": 99
+    },
+    "ring_color_frac": {
+      "green": 0.47,
+      "red": 0.4817,
+      "yellow": 0.0483
+    }
+  },
+  "old_synth_3b1": {
+    "n": 600,
+    "diameter_mean": 17.47,
+    "diameter_hist": {
+      "15": 99,
+      "16": 100,
+      "17": 102,
+      "18": 111,
+      "19": 94,
+      "20": 94
+    },
+    "ring_color_frac": {
+      "green": 0.5117,
+      "red": 0.4883
+    }
+  },
+  "overlap_gallery_other_front": {
+    "n": 582,
+    "visible_ratio_percentiles_5_25_50_75_95": [
+      0.292,
+      0.455,
+      0.609,
+      0.755,
+      0.885
+    ],
+    "frac_below_0.25": 0.0189
+  },
+  "new_overlap_stats": {
+    "overlap_rows": 146,
+    "other_cx_cy_all_inside_[2,30]": true,
+    "max_redraws_seen": 0
+  }
+}
