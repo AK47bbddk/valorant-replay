@@ -1552,7 +1552,9 @@ def _agent_match_params(cfg: dict) -> dict:
             "bg_mode", "cand_nms", "cand_per_color", "face_search", "cap_over", "gray_crowded",
             "fs_point", "fs_margin", "gray_w", "self_norm", "exclusive_dist", "neg_diff",
             "static_diff", "static_max_score", "spawn_radius",
-            "mpass2_min_score", "mpass2_reject_worse")
+            "mpass2_min_score", "mpass2_reject_worse",
+            "yolo_enabled", "yolo_mode", "yolo_conf", "yolo_iou",
+            "yolo_merge_dist", "yolo_model_path", "yolo_face_search", "yolo_trust_cand")
     return {k: am[k] for k in keys if k in am}
 
 

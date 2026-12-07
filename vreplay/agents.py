@@ -14,6 +14,7 @@ import json
 import math
 import re
 import time
+import warnings
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -254,6 +255,93 @@ def find_icons(img: np.ndarray, icon_frac: float, mask=None, per_color: int = 5,
     return out
 
 
+def _yolo_rim_color(
+    img: np.ndarray,
+    cx: int,
+    cy: int,
+    D: float,
+    fallback_color: str = "warm",
+) -> tuple[str, float]:
+    """YOLO 検出中心のアイコン縁（0.42〜0.62 D）から warm / cool / yellow を判定する。"""
+    y_r = _ring_frac(img, cx, cy, D, YELLOW)
+    w_r = _ring_frac(img, cx, cy, D, WARM)
+    c_r = _ring_frac(img, cx, cy, D, COOL)
+    if y_r >= 0.12 and y_r >= max(w_r, c_r):
+        return "yellow", y_r
+    if max(w_r, c_r) >= 0.05:
+        return ("warm", w_r) if w_r >= c_r else ("cool", c_r)
+    wf = _ring_frac(img, cx, cy, D, FACE_RING["warm"])
+    cf = _ring_frac(img, cx, cy, D, FACE_RING["cool"])
+    if max(wf, cf) >= 0.05:
+        return ("warm", wf) if wf >= cf else ("cool", cf)
+    fb = fallback_color if fallback_color in ("warm", "cool") else "warm"
+    return fb, 0.0
+
+
+def _find_icons_yolo(
+    img: np.ndarray,
+    icon_frac: float,
+    mask=None,
+    *,
+    yolo_session=None,
+    yolo_model_path: str | Path | None = None,
+    yolo_conf: float = 0.25,
+    yolo_iou: float = 0.45,
+    bg_mode: str = "subtract",
+) -> list[dict] | None:
+    """ONNX YOLO (agent クラス) からアイコン中心候補を生成する。セッション不可時は None。"""
+    from . import yolo_onnx as YO
+
+    sess = yolo_session if yolo_session is not None else YO.load_session(yolo_model_path)
+    if sess is None:
+        return None
+    res = YO.detect_minimap_objects(
+        img,
+        session=sess,
+        agent_conf=float(yolo_conf),
+        iou_thres=float(yolo_iou),
+        mask=mask,
+    )
+    if res is None:
+        return None
+    H, W = img.shape[:2]
+    D = float(icon_frac) * H
+    out: list[dict] = []
+    for d in res.get("agents") or []:
+        cx = min(W - 1, max(0, int(round(float(d["x"]) * W))))
+        cy = min(H - 1, max(0, int(round(float(d["y"]) * H))))
+        color, _ = _yolo_rim_color(img, cx, cy, D, fallback_color=str(d.get("color") or "warm"))
+        e: dict = {
+            "color": color,
+            "x": cx / W,
+            "y": cy / H,
+            "ring": round(float(d["conf"]), 2),
+            "px": (cx, cy),
+            "cand_source": "yolo",
+            "yolo_conf": float(d["conf"]),
+        }
+        if bg_mode == "flag":
+            e["bg"] = 0.0
+        out.append(e)
+    return out
+
+
+def _merge_candidates(
+    tmpl_cands: list[dict],
+    yolo_cands: list[dict],
+    D: float,
+    merge_dist: float = 0.45,
+) -> list[dict]:
+    """YOLO 候補を優先して保持し、merge_dist*D 超離れたテンプレート候補だけを和集合に追加する。"""
+    out = list(yolo_cands)
+    min_px = max(0.0, float(merge_dist) * float(D))
+    for tc in tmpl_cands:
+        tx, ty = tc["px"]
+        if all(math.hypot(yc["px"][0] - tx, yc["px"][1] - ty) > min_px for yc in yolo_cands):
+            out.append(tc)
+    return out
+
+
 def _face_score(img: np.ndarray, px: tuple[int, int], tpl: np.ndarray, D: float, inner: float = 0.42,
                 gray_w: float = 0.0) -> float:
     """(px) の近く（±0.25D）で、顔のテンプレートとの似ている度合い（CCOEFF、円の内側だけ）。
@@ -376,7 +464,12 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
           spawns: dict | None = None, spawn_radius: float = 0.12,
           mpass2_min_score: float | None = None, mpass2_reject_worse: bool = False,
           prior_speed_scale: bool = False, prior_min_sep: float = 0.6,
-          prior_fs_margin: float | None = None) -> list[dict]:
+          prior_fs_margin: float | None = None,
+          yolo_enabled: bool = False, yolo_mode: str = "yolo_only",
+          yolo_conf: float = 0.25, yolo_iou: float = 0.45,
+          yolo_merge_dist: float = 0.45, yolo_model_path: str | Path | None = None,
+          yolo_face_search: bool = True, yolo_trust_cand: bool = False,
+          yolo_session=None) -> list[dict]:
     """ミニマップ 1 枚で、誰がどこにいるか。
     ① 縁の輪（暖色・寒色・観戦中の黄色）から、アイコンらしい場所の候補を多めに拾う（重なったアイコンも
        拾えるよう、近い候補も残す）
@@ -430,6 +523,9 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
         負テンプレートを適用しない（r2 全マップ検証で ascent の any が悪化したため既定は False）"""
     if img is None or img.size == 0:
         return []
+    yolo_mode_norm = str(yolo_mode).lower()
+    if yolo_enabled and yolo_mode_norm not in ("yolo_only", "union"):
+        raise ValueError(f"Unsupported yolo_mode: {yolo_mode!r} (expected 'yolo_only' or 'union')")
     H, W = img.shape[:2]
     D = icon_frac * H
     team_color = {t: c for c, t in color_team.items()}
@@ -448,10 +544,37 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                             "ring": f["ring"], "guess": None, "color": color, "rim": f["color"],
                             "overlap": False, "margin": 0.0})
         return out
-    cands = find_icons(img, icon_frac, mask, per_color=(max(cand_per_color, 16) if bg_mode == "flag"
-                                                        else cand_per_color), thr=0.15, background=background,
-                       colors=("warm", "cool", "yellow"), nms=cand_nms, bg_mode=bg_mode)
-    if not cands and not face_search:
+    def _tmpl_cands() -> list[dict]:
+        return find_icons(
+            img, icon_frac, mask,
+            per_color=(max(cand_per_color, 16) if bg_mode == "flag" else cand_per_color),
+            thr=0.15, background=background, colors=("warm", "cool", "yellow"),
+            nms=cand_nms, bg_mode=bg_mode,
+        )
+
+    use_face_search = bool(face_search)
+    if yolo_enabled:
+        yolo_cands = _find_icons_yolo(
+            img, icon_frac, mask,
+            yolo_session=yolo_session, yolo_model_path=yolo_model_path,
+            yolo_conf=yolo_conf, yolo_iou=yolo_iou, bg_mode=bg_mode,
+        )
+        if yolo_cands is None:
+            warnings.warn(
+                "yolo_enabled=True ですが ONNX セッションが利用できないためテンプレート検出にフォールバックします",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            cands = _tmpl_cands()
+        elif yolo_mode_norm == "union":
+            cands = _merge_candidates(_tmpl_cands(), yolo_cands, D, merge_dist=yolo_merge_dist)
+        else:
+            cands = yolo_cands
+            if not yolo_face_search:
+                use_face_search = False
+    else:
+        cands = _tmpl_cands()
+    if not cands and not use_face_search:
         return []
     ags = list(dict.fromkeys(a for _, a in slots))
     off = {a: 0.0 for a in ags}
@@ -589,6 +712,9 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
     if strict:
         ok_rows = []
         for i, f in enumerate(cands):
+            if yolo_trust_cand and f.get("cand_source") == "yolo":
+                ok_rows.append(i)
+                continue
             x, y = f["px"]
             if f["color"] != "yellow" and _filled_ratio(img, x, y, f["color"], D) >= 0.5:
                 if filled_rescue_ok(i, f):
@@ -737,7 +863,7 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
             decided.add(i)
 
     # 段階 5：輪の候補が出ない枠を、顔のテンプレートでフレーム全体から探して足す
-    if face_search:
+    if use_face_search:
         d = max(6, int(round(D)))
         fmask = _circle_mask(d, 0.42)
         mr = (cv2.resize(mask.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST)
