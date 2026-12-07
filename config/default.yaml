@@ -168,7 +168,7 @@ tactics:
     filled_rescue: 0.62      # 顔そのものが縁と同じ色を含むエージェント（Chamber など）を filled で捨てない（null で切）
     tpl_fill_min: 0.30
     margin_exclusive: true   # 同じフレームで残したエージェントを 2 番目の相手から外す
-    margin_pair: false       # 似た 2 人ほど必要な差を小さくする
+    margin_pair: true       # 似た 2 人ほど必要な差を小さくする
     gray_floor: 0.45         # thr 未満でも条件付きで残す下限（null で切）
     gray_margin: 0.15
     gray_face_std: 18
@@ -191,19 +191,19 @@ tactics:
     mpass2_min_score: 0.62   # accuracy-stage1-r1：2周目無競合スコア下限（0.62+reject_worse で dev130 Track CL-P 86.35%→87.01%・H43不変）
     mpass2_reject_worse: true  # margin_exclusive 2周目で除外候補より劣る割当を拒否
     yolo_enabled: true      # accuracy-stage2-r1：ONNX 位置検出器（minimap_yolo_640.onnx）を前段に接続するか（2026-12-07有効化）
-    yolo_mode: "yolo_only"   # "yolo_only"（YOLO 位置候補のみ）| "union"（YOLO＋テンプレート find_icons の和集合）
-    yolo_conf: 0.25          # YOLO agent クラスの信頼度下限
+    yolo_mode: "union"   # "yolo_only"（YOLO 位置候補のみ）| "union"（YOLO＋テンプレート find_icons の和集合）
+    yolo_conf: 0.15          # YOLO agent クラスの信頼度下限
     yolo_iou: 0.45           # YOLO NMS IoU 閾値
     yolo_merge_dist: 0.45    # union モードでテンプレート候補と重複統合する距離（アイコン直径 D の比）
     yolo_model_path: null    # ONNX ファイルの明示パス（null なら VREPLAY_YOLO_ONNX → 既定候補を探索）
     yolo_face_search: true   # yolo_only モードで face_search（全画面顔照合）を併用するか
     yolo_trust_cand: false   # true で YOLO 由来候補の filled/flat 除外をスキップ（比較用。既定 false）
-    # accuracy-stage2b：トラップ/スパイク除外ガード＆②閾値未満救済（yolo_enabled: true 側で検証、本番既定 OFF 維持）
+    # accuracy-stage2b：トラップ/スパイク除外ガード＆②閾値未満救済（2026-12-07プリセット全体を既定化）
     # 推奨 YOLO 併用プリセット（stage2b_combined）: yolo_enabled: true, yolo_mode: "union", yolo_conf: 0.15, margin_pair: true, spike_guard: true
     yolo_ability_conf: 0.50      # YOLO ability_other による設置物除外の信頼度下限（null で切。yolo_enabled: true 時のみ有効）
     yolo_ability_dist: 0.85      # ability_other 除外の距離上限（D 比）
     yolo_ability_max_score: 0.75 # 顔スコアがこの値以上ならトラップ近傍でも本物として保護
-    spike_guard: false           # 非 CCOEFF 構造ガード：スパイク除外（非 YOLO 本番経路維持のため既定 false、YOLO 有効化時に true）
+    spike_guard: true           # 非 CCOEFF 構造ガード：スパイク除外（2026-12-07プリセット既定化で true）
     yolo_crowded_only: true      # union で弱いテンプレート雑音による YOLO 候補の偽 crowded 化を防止
     yolo_rescue_conf: 0.55       # 高信頼 YOLO 候補の救済下限（null で切。stage2b: CL-R 83.63%→84.68%, CL-P 89.29%→90.24%）
     yolo_rescue_thr: 0.50        # yolo_rescue 救済時の顔スコア下限

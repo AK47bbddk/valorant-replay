@@ -48,7 +48,7 @@ def test_default_yaml_stage2b_wiring_and_yolo_enabled():
         "yolo_ability_conf": 0.50,
         "yolo_ability_dist": 0.85,
         "yolo_ability_max_score": 0.75,
-        "spike_guard": False,
+        "spike_guard": True,
         "yolo_crowded_only": True,
         "yolo_rescue_conf": 0.55,
         "yolo_rescue_thr": 0.50,

@@ -84,8 +84,8 @@ def test_default_yaml_yolo_enabled():
     cfg = yaml.safe_load((ROOT / "config" / "default.yaml").read_text("utf-8"))
     am = TT._agent_match_params(cfg)
     assert am["yolo_enabled"] is True  # 2026-12-07 test_sealed判定合格で有効化
-    assert am["yolo_mode"] == "yolo_only"
-    assert am["yolo_conf"] == 0.25
+    assert am["yolo_mode"] == "union"
+    assert am["yolo_conf"] == 0.15
     assert am["yolo_iou"] == 0.45
     assert am["yolo_merge_dist"] == 0.45
     assert am["yolo_model_path"] is None
