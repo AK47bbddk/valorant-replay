@@ -514,8 +514,8 @@ cycles:
 両チームに同じエージェントがいて 1 つのアイコンが両方に割り当てられたときは点の高い方だけを残し（`tactics.agent_match.exclusive_dist`）、
 キルフィードで死亡が分かった選手の死亡 1 秒後以降の検出は使わず、前後から 4 秒以上離れた孤立した弱い検出は軌跡にしません（`tactics.track`）。
 `tactics.match_dump: 1` で照合の生の結果を `_tactics/agents_dump/match_dump.json` に書き出せます（軌跡の指標は `vreplay/track_metrics.py`）。
-ONNX 位置検出器の接続（`tactics.yolo_enabled`）と設置物・死亡マーカー除外ガードは、段階2の判定が No-Go のため既定 `false`（無効）のままです。
-ID 未確定位置点の保持（`tactics.agent_match.keep_unidentified`）とロスター拘束スナップ（`tactics.track.roster_snap`）・縁色ソフト化（`soft_rim_color`）も既定 `false` で実装しています。採用基準は合格（5 秒格子 CL-R 77.82%→81.16%、CL-P 91.32%→91.38%）ですが、有効化は別判断です（詳細は `docs/tasks/accuracy-stage3a.md`）。
+ONNX 位置検出器の接続（`tactics.yolo_enabled`）は、test_sealed 事前登録4基準の合格（5秒格子 CL-R 72.35%→83.60%、CL-P 95.80%→97.08%、whole 61→56、1マップ約4分35秒）を受け、2026-12-07に既定 `true`（有効）へ切り替えました。設置物・死亡マーカー除外ガード（`spike_guard`）は既定 `false` のままです。
+ID 未確定位置点の保持（`tactics.agent_match.keep_unidentified`）とロスター拘束スナップ（`tactics.track.roster_snap`）も既定 `true` で有効化しています（縁色ソフト化 `soft_rim_color` は既定 `false` のまま）。採用基準は合格（5 秒格子 CL-R 77.82%→81.16%、CL-P 91.32%→91.38%）で、有効化判定の詳細は `docs/tasks/accuracy-enable-check.md` を参照してください。
 `tactics.track_every`（0 で止める）・`tactics.snap_every`・`video.minimap_quality` で変えられます。
 
 ### スクリムの動画

@@ -127,8 +127,8 @@ tactics:
     lone_spatial_gap: 10.0   # 時間孤立点でも強アンカーと空間整合（この秒数以内かつ lone_spatial_dist*scale 以内）なら残す
     lone_spatial_dist: 0.15  # 空間支持付き孤立判定の最大距離（scale 比）
     ability_jump_run_pad: true  # 能力跳躍ルール（dt > 1s）の距離上限に走り移動ぶんを許容
-    # accuracy-stage3a：ロスター拘束スナップ（既定 OFF。keep_unidentified と併用）
-    roster_snap: false           # ID 未確定位置点をロスター拘束・ハンガリアン法で未確定生存選手へスナップするか
+    # accuracy-stage3a：ロスター拘束スナップ（2026-12-07有効化。keep_unidentified と併用）
+    roster_snap: true           # ID 未確定位置点をロスター拘束・ハンガリアン法で未確定生存選手へスナップするか
     snap_w_face: 0.45            # スナップコストの顔スコア重み
     snap_w_dist: 0.35            # スナップコストの位置連続性重み
     snap_w_color: 0.20           # スナップコストのチーム色一致重み
@@ -190,7 +190,7 @@ tactics:
                              # 顔の score + neg_diff 以上なら設置物として落とす（null で切）
     mpass2_min_score: 0.62   # accuracy-stage1-r1：2周目無競合スコア下限（0.62+reject_worse で dev130 Track CL-P 86.35%→87.01%・H43不変）
     mpass2_reject_worse: true  # margin_exclusive 2周目で除外候補より劣る割当を拒否
-    yolo_enabled: false      # accuracy-stage2-r1：ONNX 位置検出器（minimap_yolo_640.onnx）を前段に接続するか（既定 OFF）
+    yolo_enabled: true      # accuracy-stage2-r1：ONNX 位置検出器（minimap_yolo_640.onnx）を前段に接続するか（2026-12-07有効化）
     yolo_mode: "yolo_only"   # "yolo_only"（YOLO 位置候補のみ）| "union"（YOLO＋テンプレート find_icons の和集合）
     yolo_conf: 0.25          # YOLO agent クラスの信頼度下限
     yolo_iou: 0.45           # YOLO NMS IoU 閾値
@@ -212,9 +212,9 @@ tactics:
     yolo_hi_margin_conf: 0.70    # 高信頼 YOLO＋高顔スコア時の margin 緩和下限（null で切。union 評価時は margin_pair: true 併用）
     yolo_hi_margin: 0.02         # 高信頼 YOLO＋高顔スコア時の必要差下限
     yolo_hi_score: 0.68          # yolo_hi_margin 適用に必要な顔スコア下限
-    # accuracy-stage3a：ID 未確定位置点の保持と縁色ソフト化（既定 OFF）
+    # accuracy-stage3a：ID 未確定位置点の保持と縁色ソフト化（keep_unidentifiedは2026-12-07有効化、soft_rim_colorは既定OFF維持）
     # 推奨 Stage 3a 併用プリセット（stage2b_combined 上へ重ねる）: keep_unidentified: true, yolo_unid_conf: 0.25, soft_rim_color: false, roster_snap: true, snap_soft_rim: true, snap_min_face: 0.42（評価時は 0.15 キャッシュへ snap_min_yolo_conf=0.25 を適用。スナップ下限は 0.25 で同一、tracks_unidentified 残余件数のみ 0.25 でさらに減少）
-    keep_unidentified: false     # 顔照合で落ちた高信頼 YOLO 位置点を id=None として保持するか
+    keep_unidentified: true     # 顔照合で落ちた高信頼 YOLO 位置点を id=None として保持するか
     yolo_unid_conf: 0.25         # id=None として保持する YOLO 信頼度下限
     soft_rim_color: false        # 1 段目 match で縁色不一致を硬い除外でなくソフトペナルティとして扱うか
     soft_rim_penalty: 0.25       # soft_rim_color 有効時の縁色不一致ペナルティ係数

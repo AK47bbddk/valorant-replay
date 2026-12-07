@@ -24,17 +24,18 @@ from vreplay import track_metrics as TM
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_default_yaml_stage3a_wiring_and_all_disabled():
+def test_default_yaml_stage3a_wiring_and_enabled():
     cfg = yaml.safe_load((ROOT / "config" / "default.yaml").read_text("utf-8"))
     am = TT._agent_match_params(cfg)
     tk = TT._track_params(cfg)
 
-    # All activation flags must remain default OFF
-    assert am["yolo_enabled"] is False
+    # 2026-12-07 test_sealed判定合格で yolo/keep_unidentified/roster_snap を有効化
+    # spike_guard / soft_rim_color は既定 OFF 維持
+    assert am["yolo_enabled"] is True
     assert am["spike_guard"] is False
-    assert am["keep_unidentified"] is False
+    assert am["keep_unidentified"] is True
     assert am["soft_rim_color"] is False
-    assert tk["roster_snap"] is False
+    assert tk["roster_snap"] is True
 
     # Wiring check
     for k in ("keep_unidentified", "yolo_unid_conf", "soft_rim_color", "soft_rim_penalty"):
