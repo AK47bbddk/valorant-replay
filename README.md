@@ -514,6 +514,7 @@ cycles:
 両チームに同じエージェントがいて 1 つのアイコンが両方に割り当てられたときは点の高い方だけを残し（`tactics.agent_match.exclusive_dist`）、
 キルフィードで死亡が分かった選手の死亡 1 秒後以降の検出は使わず、前後から 4 秒以上離れた孤立した弱い検出は軌跡にしません（`tactics.track`）。
 `tactics.match_dump: 1` で照合の生の結果を `_tactics/agents_dump/match_dump.json` に書き出せます（軌跡の指標は `vreplay/track_metrics.py`）。
+ONNX 位置検出器の接続（`tactics.yolo_enabled`）と設置物・死亡マーカー除外ガードは、段階2の判定が No-Go のため既定 `false`（無効）のままです。
 `tactics.track_every`（0 で止める）・`tactics.snap_every`・`video.minimap_quality` で変えられます。
 
 ### スクリムの動画
