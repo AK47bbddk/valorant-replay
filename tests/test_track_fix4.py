@@ -160,6 +160,18 @@ def test_track_params_defaults_and_null():
         "lone_spatial_gap": None,
         "lone_spatial_dist": None,
         "ability_jump_run_pad": False,
+        "roster_snap": False,
+        "snap_w_face": 0.45,
+        "snap_w_dist": 0.35,
+        "snap_w_color": 0.20,
+        "snap_max_cost": 0.55,
+        "snap_min_face": 0.42,
+        "snap_min_margin": 0.0,
+        "snap_min_yolo_conf": 0.25,
+        "snap_soft_rim": True,
+        "snap_max_gap": 12.0,
+        "snap_bidirectional": True,
+        "snap_rechain": False,
     }
     assert TT._track_params({}) == {
         "death_grace": 1.0, "lone_gap": None, "lone_score": None,

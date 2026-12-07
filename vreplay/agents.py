@@ -28,6 +28,10 @@ COOL = [((75, 40, 80), (100, 255, 255))]
 # 観戦中（画面に映っている）の選手のアイコンは、チーム色ではなく黄色の縁になる
 YELLOW = [((20, 90, 150), (34, 255, 255))]
 RANGES = {"warm": WARM, "cool": COOL, "yellow": YELLOW}
+# keep_unidentified 用の重複・アビリティ除外距離係数（D = icon_frac * H）
+_UNID_SAME_DET_D = 0.25       # 既出力アイコン中心と同一検出とみなす半径
+_UNID_CONFIRMED_DUP_D = 0.45  # 確定済み顔・事前座標アイコンの近傍除外半径
+_UNID_ABILITY_GUARD_D = 0.50  # YOLO アビリティ誤認除外半径
 
 
 def _norm(s: str) -> str:
@@ -255,6 +259,27 @@ def find_icons(img: np.ndarray, icon_frac: float, mask=None, per_color: int = 5,
     return out
 
 
+def _yolo_rim_scores(img: np.ndarray, cx: int, cy: int, D: float) -> dict[str, float]:
+    """YOLO 検出中心のアイコン縁（0.42〜0.62 D）の暖色・寒色・黄色の生割合を返す。"""
+    y_r = _ring_frac(img, cx, cy, D, YELLOW)
+    w_r = _ring_frac(img, cx, cy, D, WARM)
+    c_r = _ring_frac(img, cx, cy, D, COOL)
+    if max(w_r, c_r) < 0.05:
+        wf = _ring_frac(img, cx, cy, D, FACE_RING["warm"])
+        cf = _ring_frac(img, cx, cy, D, FACE_RING["cool"])
+    else:
+        wf = cf = 0.0
+    return {
+        "warm": round(max(w_r, 0.6 * wf), 4),
+        "cool": round(max(c_r, 0.6 * cf), 4),
+        "yellow": round(y_r, 4),
+        "raw_warm": round(w_r, 4),
+        "raw_cool": round(c_r, 4),
+        "face_warm": round(wf, 4),
+        "face_cool": round(cf, 4),
+    }
+
+
 def _yolo_rim_color(
     img: np.ndarray,
     cx: int,
@@ -263,15 +288,13 @@ def _yolo_rim_color(
     fallback_color: str = "warm",
 ) -> tuple[str, float]:
     """YOLO 検出中心のアイコン縁（0.42〜0.62 D）から warm / cool / yellow を判定する。"""
-    y_r = _ring_frac(img, cx, cy, D, YELLOW)
-    w_r = _ring_frac(img, cx, cy, D, WARM)
-    c_r = _ring_frac(img, cx, cy, D, COOL)
+    rs = _yolo_rim_scores(img, cx, cy, D)
+    y_r, w_r, c_r = rs["yellow"], rs["raw_warm"], rs["raw_cool"]
     if y_r >= 0.12 and y_r >= max(w_r, c_r):
         return "yellow", y_r
     if max(w_r, c_r) >= 0.05:
         return ("warm", w_r) if w_r >= c_r else ("cool", c_r)
-    wf = _ring_frac(img, cx, cy, D, FACE_RING["warm"])
-    cf = _ring_frac(img, cx, cy, D, FACE_RING["cool"])
+    wf, cf = rs["face_warm"], rs["face_cool"]
     if max(wf, cf) >= 0.05:
         return ("warm", wf) if wf >= cf else ("cool", cf)
     fb = fallback_color if fallback_color in ("warm", "cool") else "warm"
@@ -313,7 +336,20 @@ def _find_icons_yolo_objects(
     for d in res.get("agents") or []:
         cx = min(W - 1, max(0, int(round(float(d["x"]) * W))))
         cy = min(H - 1, max(0, int(round(float(d["y"]) * H))))
-        color, _ = _yolo_rim_color(img, cx, cy, D, fallback_color=str(d.get("color") or "warm"))
+        rs = _yolo_rim_scores(img, cx, cy, D)
+        if rs["yellow"] >= 0.12 and rs["yellow"] >= max(rs["raw_warm"], rs["raw_cool"]):
+            color = "yellow"
+            rim_team_ok = False
+        elif max(rs["raw_warm"], rs["raw_cool"]) >= 0.05:
+            color = "warm" if rs["raw_warm"] >= rs["raw_cool"] else "cool"
+            rim_team_ok = True
+        elif max(rs["face_warm"], rs["face_cool"]) >= 0.05:
+            color = "warm" if rs["face_warm"] >= rs["face_cool"] else "cool"
+            rim_team_ok = True
+        else:
+            fb = str(d.get("color") or "warm")
+            color = fb if fb in ("warm", "cool") else "warm"
+            rim_team_ok = False
         e: dict = {
             "color": color,
             "x": cx / W,
@@ -322,6 +358,8 @@ def _find_icons_yolo_objects(
             "px": (cx, cy),
             "cand_source": "yolo",
             "yolo_conf": float(d["conf"]),
+            "rim_scores": {"warm": rs["warm"], "cool": rs["cool"], "yellow": rs["yellow"]},
+            "rim_team_ok": rim_team_ok,
         }
         if bg_mode == "flag":
             e["bg"] = 0.0
@@ -529,7 +567,9 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
           yolo_rescue_conf: float | None = None, yolo_rescue_thr: float = 0.50,
           yolo_rescue_margin: float = 0.08, yolo_rescue_std: float = 12.0,
           yolo_hi_margin_conf: float | None = None, yolo_hi_margin: float = 0.03,
-          yolo_hi_score: float = 0.68) -> list[dict]:
+          yolo_hi_score: float = 0.68,
+          keep_unidentified: bool = False, yolo_unid_conf: float = 0.25,
+          soft_rim_color: bool = False, soft_rim_penalty: float = 0.25) -> list[dict]:
     """ミニマップ 1 枚で、誰がどこにいるか。
     ① 縁の輪（暖色・寒色・観戦中の黄色）から、アイコンらしい場所の候補を多めに拾う（重なったアイコンも
        拾えるよう、近い候補も残す）
@@ -706,14 +746,26 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
         others = [face[i, kk] for kk in ks if kk != k]
         return ags[k], float(face[i, k]), float(max(others) if others else -1.0)
 
+    def is_soft_yolo(i, t=None) -> bool:
+        if not (soft_rim_color and cands[i].get("cand_source") == "yolo"):
+            return False
+        if t is None:
+            return True
+        return cands[i]["color"] != "yellow" and team_color.get(t) != cands[i]["color"]
+
     def second_for(i, a, t, exclude=None) -> float:
         """候補 i で、a 以外の照合先の顔の点の最大。exclude の (チーム, エージェント) は数に入れない。"""
         excl = exclude or set()
         ks = []
-        for a2 in team_agents(cands[i]):
+        allow_all = is_soft_yolo(i, t)
+        pool = ags if allow_all else team_agents(cands[i])
+        for a2 in pool:
             if a2 == a or a2 not in ags:
                 continue
-            if cands[i]["color"] == "yellow":
+            if allow_all:
+                if (t, a2) in excl or (color_team.get(cands[i]["color"]), a2) in excl:
+                    continue
+            elif cands[i]["color"] == "yellow":
                 if (t, a2) in excl:
                     continue
             elif (color_team.get(cands[i]["color"]), a2) in excl:
@@ -725,9 +777,10 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
         """候補 i を照合してよいエージェント全員の点（debug 用。チーム色の縁ならそのチーム、黄色なら全員）。"""
         return {a: float(face[i, ags.index(a)]) for a in team_agents(cands[i]) if a in ags}
 
-    def second_agent_of(i):
+    def second_agent_of(i, allow_all: bool = False):
         """候補 i で 2 番目に似ているエージェント名（いなければ None。debug 用）。"""
-        ks = [ags.index(a) for a in team_agents(cands[i]) if a in ags]
+        pool = ags if allow_all else team_agents(cands[i])
+        ks = [ags.index(a) for a in pool if a in ags]
         if len(ks) < 2:
             return None
         ks.sort(key=lambda kk: face[i, kk], reverse=True)
@@ -780,14 +833,14 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                 r = np.nan_to_num(r, nan=-1.0, posinf=-1.0, neginf=-1.0)
                 sim[(a1, a2)] = sim[(a2, a1)] = float(r.max())
 
-    def margin_limit(i, a, score: float | None = None) -> float:
+    def margin_limit(i, a, score: float | None = None, t: int | None = None) -> float:
         """その組に必要な差。crowded は今までどおり、margin_pair なら似ている 2 人ほど小さく。"""
         if crowded[i]:
             lim = crowded_margin
         elif not margin_pair:
             lim = margin
         else:
-            sec_ag = second_agent_of(i)
+            sec_ag = second_agent_of(i, allow_all=is_soft_yolo(i, t))
             s = sim.get((a, sec_ag)) if sec_ag is not None else None
             if s is None:
                 lim = margin
@@ -833,7 +886,19 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
             tc = team_color.get(t)
             if f["color"] == "yellow" or tc is None:
                 continue
-            total[i, j] += 0.1 if f["color"] == tc else -9.0     # 縁の色が相手チーム → 割り当てない
+            if f["color"] == tc:
+                total[i, j] += 0.1
+            elif soft_rim_color and f.get("cand_source") == "yolo":
+                rs = f.get("rim_scores") or {}
+                own_r = float(rs.get(tc, 0.0))
+                opp_r = float(rs.get(f["color"], 0.0))
+                rim_margin = max(0.0, opp_r - own_r)
+                rim_strength = float(np.clip(rim_margin / 0.20, 0.2, 1.5))
+                if crowded[i]:
+                    rim_strength *= 0.5
+                total[i, j] -= float(soft_rim_penalty) * rim_strength
+            else:
+                total[i, j] -= 9.0     # 縁の色が相手チーム → 割り当てない
     sub = total[ok_rows] if ok_rows else np.zeros((0, len(slots)))
     pairs = []
     for li, j in _assign(sub):
@@ -884,7 +949,7 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
             continue
         sec = second_for(i, a, t)
         # d. 差の確かめ（そのチームに照合できるエージェントが 1 人だけなら飛ばす）
-        if strict and len(team_agents(cands[i])) > 1 and float(S[i, j]) - sec < margin_limit(i, a, float(S[i, j])):
+        if strict and (len(team_agents(cands[i])) > 1 or is_soft_yolo(i, t)) and float(S[i, j]) - sec < margin_limit(i, a, float(S[i, j]), t=t):
             reasons[i] = "margin"
             if margin_exclusive:
                 margin_hold.append((i, j))
@@ -917,7 +982,7 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
         if sec <= -0.99 and mpass2_min_score is not None and not boosted[i, j] and float(S[i, j]) < float(mpass2_min_score):
             reasons[i] = "margin"
             continue
-        if strict and len(team_agents(cands[i])) > 1 and float(S[i, j]) - sec < margin_limit(i, a, float(S[i, j])):
+        if strict and (len(team_agents(cands[i])) > 1 or is_soft_yolo(i, t)) and float(S[i, j]) - sec < margin_limit(i, a, float(S[i, j]), t=t):
             reasons[i] = "margin"
             continue
         used[t] += 1
@@ -1166,6 +1231,67 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                               "agent": e["agent"], "score": e["score"], "second": None, "second_agent": None,
                               "faces": {}, "ring": e.get("ring", 0.0), "reason": "exclusive"})
 
+    if keep_unidentified and yolo_enabled and cands:
+        non_yolo_kept_px = [
+            cands[k]["px"] for k in decided if cands[k].get("cand_source") != "yolo"
+        ]
+        for i, f in enumerate(cands):
+            if i in decided:
+                continue
+            if f.get("cand_source") != "yolo" or float(f.get("yolo_conf") or 0.0) < float(yolo_unid_conf):
+                continue
+            fx, fy = f["px"]
+            y_conf = float(f.get("yolo_conf") or 0.0)
+            if any(math.hypot(float(e["x"]) * W - fx, float(e["y"]) * H - fy) <= _UNID_SAME_DET_D * D for e in out):
+                continue
+            if any(math.hypot(float(e["x"]) * W - fx, float(e["y"]) * H - fy) <= _UNID_CONFIRMED_DUP_D * D
+                   for e in out if e.get("source") in ("face", "prior")):
+                continue
+            if any(math.hypot(nx - fx, ny - fy) <= _UNID_CONFIRMED_DUP_D * D for nx, ny in non_yolo_kept_px):
+                continue
+            if spike_guard and _is_spike_icon(img, fx, fy, D):
+                continue
+            if yolo_abilities and any(
+                math.hypot(ab["px"][0] - fx, ab["px"][1] - fy) <= _UNID_ABILITY_GUARD_D * D and float(ab.get("conf") or 0.0) > y_conf
+                for ab in yolo_abilities
+            ):
+                continue
+            if team_masks:
+                valid_tm = [tm_m for tm_m in team_masks.values() if tm_m is not None and tm_m.shape[:2] == (H, W)]
+                if valid_tm and not any(_on_floor(tm_m, fx, fy, W, H, tol=1) for tm_m in valid_tm):
+                    continue
+            face_candidates = sorted(
+                [{"team": int(t), "agent": a, "score": round(float(S_raw[i, j]), 3)}
+                 for j, (t, a) in enumerate(slots)],
+                key=lambda item: -item["score"],
+            )
+            best_ag, best_sc, sec_sc = best(i)
+            inferred_team = (
+                color_team.get(f["color"])
+                if f["color"] in ("warm", "cool") and f.get("rim_team_ok", True)
+                else None
+            )
+            out.append({
+                "agent": None,
+                "id": None,
+                "team": inferred_team,
+                "x": f["x"],
+                "y": f["y"],
+                "score": round(float(best_sc), 2) if best_sc > -1.0 else 0.0,
+                "ring": f["ring"],
+                "guess": best_ag,
+                "color": f["color"],
+                "rim": f["color"],
+                "rim_scores": dict(f.get("rim_scores") or {}),
+                "overlap": bool(crowded[i]),
+                "margin": round(float(best_sc - sec_sc), 2) if best_sc > -1.0 and sec_sc > -1.0 else 0.0,
+                "cand_source": "yolo",
+                "yolo_conf": round(y_conf, 3),
+                "tier": "unidentified",
+                "reason": reasons.get(i, "thr"),
+                "face_candidates": face_candidates,
+            })
+
     if debug is not None:
         for i, f in enumerate(cands):
             if i in decided:
@@ -1378,7 +1504,8 @@ def contact_sheet(img: np.ndarray, found: list[dict], icons: dict[str, np.ndarra
         t = icons.get(f.get("agent") or f.get("guess"))
         t = t if t is not None else np.zeros((64, 64, 3), np.uint8)
         tile = np.hstack([c, t])
-        cv2.putText(tile, f"{(f.get('agent') or '?' + str(f.get('guess') or ''))[:7]} {f['score']:.2f} T{f['team']}", (2, 10), cv2.FONT_HERSHEY_SIMPLEX,
+        tm_lbl = f.get("team") if f.get("team") is not None else "?"
+        cv2.putText(tile, f"{(f.get('agent') or '?' + str(f.get('guess') or ''))[:7]} {f['score']:.2f} T{tm_lbl}", (2, 10), cv2.FONT_HERSHEY_SIMPLEX,
                     0.3, (255, 255, 255), 1, cv2.LINE_AA)
         tiles.append(tile)
     if not tiles:

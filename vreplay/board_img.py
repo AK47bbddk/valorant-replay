@@ -132,6 +132,8 @@ def from_tracks(
     ts = sorted({round(t / 5) * 5 if j < k - 1 else round(t) for j, t in enumerate(ts)})
     dots = []
     for a, pts in tr.items():
+        if not a or a == "?":
+            continue
         valid_pts = (pts or []) if show else [
             q for q in (pts or [])
             if not _point_hidden(q, agent=a, t=(q[0] if isinstance(q, (list, tuple)) and q else None), interp_kind_map=ik_map, min_score=min_score)
@@ -178,7 +180,9 @@ def from_round(
     names = []
     for m, e in use:
         for item in ag[m]:
-            if not show and _point_hidden(item, agent=item[0] if item else None, t=e, interp_kind_map=ik_map, min_score=min_score):
+            if not item or not item[0] or item[0] == "?":
+                continue
+            if not show and _point_hidden(item, agent=item[0], t=e, interp_kind_map=ik_map, min_score=min_score):
                 continue
             a = item[0]
             if a not in names:

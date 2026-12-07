@@ -666,9 +666,11 @@ def _penalties(frames: list, icon_frac: float | None, aspect: float) -> dict:
     for fi, (_t, found) in enumerate(frames):
         found = found or []
         for ei, e in enumerate(found):
+            if not e.get("agent"):
+                continue
             pen = OVERLAP_PENALTY if (e.get("overlap") or e.get("tier") == "gray") else 0.0
             if near is not None and any(
-                    o is not e and o.get("team") == e.get("team") and o.get("agent") != e.get("agent")
+                    o is not e and o.get("agent") and o.get("team") == e.get("team") and o.get("agent") != e.get("agent")
                     and _dist((float(o["x"]), float(o["y"])), (float(e["x"]), float(e["y"])), aspect) <= near
                     for o in found):
                 pen += OVERLAP_PENALTY
@@ -790,6 +792,412 @@ def _backfill_start(pts: list, times: list[float], start: float, own_sp: tuple[f
     return prefix + rest
 
 
+def _unid_entry(tf: float, start: float, u: dict, reason: str) -> dict:
+    """ID 未確定点（id=None）の出力用コンパクト辞書。"""
+    return {
+        "t": round(tf - start, 1),
+        "x": round(float(u["x"]), 4),
+        "y": round(float(u["y"]), 4),
+        "team": u.get("team"),
+        "agent": None,
+        "id": None,
+        "score": round(float(u.get("score") or 0.0), 3),
+        "color": u.get("color"),
+        "rim": u.get("rim", u.get("color")),
+        "overlap": bool(u.get("overlap")),
+        "yolo_conf": u.get("yolo_conf"),
+        "guess": u.get("guess"),
+        "reason": reason,
+    }
+
+
+def _solve_hungarian(cost_mat: np.ndarray) -> list[tuple[int, int]]:
+    """コスト行列の最小重み 1 対 1 割当を返す。"""
+    n, m = cost_mat.shape
+    if n == 0 or m == 0:
+        return []
+    try:
+        from scipy.optimize import linear_sum_assignment
+        r, c = linear_sum_assignment(cost_mat)
+        return list(zip(r.tolist(), c.tolist()))
+    except Exception:
+        order = sorted((float(cost_mat[i, j]), i, j) for i in range(n) for j in range(m))
+        used_r, used_c, out = set(), set(), []
+        for _, i, j in order:
+            if i in used_r or j in used_c:
+                continue
+            used_r.add(i)
+            used_c.add(j)
+            out.append((i, j))
+        return out
+
+
+def _snap_geo_dist(p_xy: tuple[float, float], u_xy: tuple[float, float], reach_lim: float,
+                   aspect: float, walls) -> float | None:
+    """直線および壁あり測地距離が reach_lim 以内なら距離を、超過なら None を返す。"""
+    d = _dist(p_xy, u_xy, aspect)
+    if d > reach_lim:
+        return None
+    if walls is None:
+        return d
+    g = walls.geo(p_xy, u_xy, d)
+    return g if g <= reach_lim else None
+
+
+def _snap_cell_cost(
+    *,
+    u: dict,
+    s_face: float,
+    tf: float,
+    team: int,
+    agent: str,
+    tc: str | None,
+    opp_tc: str | None,
+    prev_p: tuple | None,
+    next_p: tuple | None,
+    start: float,
+    scale: float,
+    aspect: float,
+    walls,
+    spawns: dict | None,
+    attack_team: int | None,
+    spawn_window: float,
+    snap_w_face: float,
+    snap_w_dist: float,
+    snap_w_color: float,
+    snap_soft_rim: bool,
+) -> tuple[float, float, float] | None:
+    """選手 k と未確定候補 u の単一ペアの割当コスト (total_cost, dist_cost, color_cost) を計算する。実行不可なら None。"""
+    face_cost = 1.0 - max(0.0, min(1.0, s_face))
+    u_col = u.get("color")
+    rs = u.get("rim_scores") or {}
+    if u_col == "yellow" or tc is None:
+        color_cost = 0.0
+    elif not snap_soft_rim:
+        if u_col != tc:
+            return None
+        color_cost = 0.0
+    else:
+        if not rs:
+            color_cost = 0.0 if u_col == tc else 1.0
+        else:
+            own_r = float(rs.get(tc, 0.0))
+            opp_r = float(rs.get(opp_tc, 0.0)) if opp_tc else 0.0
+            if own_r >= opp_r:
+                color_cost = 0.0
+            else:
+                color_cost = min(1.5, (opp_r - own_r) / 0.20)
+                if u.get("overlap"):
+                    color_cost *= 0.5
+
+    u_xy = (float(u["x"]), float(u["y"]))
+    if prev_p is not None and next_p is not None:
+        dt_prev = tf - float(prev_p[0])
+        dt_next = float(next_p[0]) - tf
+        r_prev = run_reach(dt_prev, scale, agent)
+        r_next = run_reach(dt_next, scale, agent)
+        g_prev = _snap_geo_dist(prev_p[1:3], u_xy, r_prev, aspect, walls)
+        g_next = _snap_geo_dist(next_p[1:3], u_xy, r_next, aspect, walls)
+        if g_prev is None or g_next is None:
+            return None
+        w = dt_prev / max(1e-6, dt_prev + dt_next)
+        if walls is not None:
+            pl = walls.path(prev_p[1:3], next_p[1:3])
+            p_exp = _point_on(pl, w, aspect) if pl is not None else (
+                prev_p[1] + (next_p[1] - prev_p[1]) * w,
+                prev_p[2] + (next_p[2] - prev_p[2]) * w,
+            )
+        else:
+            p_exp = (
+                prev_p[1] + (next_p[1] - prev_p[1]) * w,
+                prev_p[2] + (next_p[2] - prev_p[2]) * w,
+            )
+        d_exp = _dist(p_exp, u_xy, aspect)
+        dist_cost = min(
+            1.0,
+            0.5 * (d_exp / max(0.18 * scale, 1e-6))
+            + 0.5 * max(g_prev / max(r_prev, 1e-6), g_next / max(r_next, 1e-6)),
+        )
+    elif prev_p is not None:
+        dt_prev = tf - float(prev_p[0])
+        r_prev = run_reach(dt_prev, scale, agent)
+        g_prev = _snap_geo_dist(prev_p[1:3], u_xy, r_prev, aspect, walls)
+        if g_prev is None:
+            return None
+        dist_cost = min(
+            1.0,
+            0.5 * (g_prev / max(r_prev, 1e-6))
+            + 0.5 * min(1.0, g_prev / max(0.25 * scale, 1e-6)),
+        )
+    elif next_p is not None:
+        dt_next = float(next_p[0]) - tf
+        r_next = run_reach(dt_next, scale, agent)
+        g_next = _snap_geo_dist(next_p[1:3], u_xy, r_next, aspect, walls)
+        if g_next is None:
+            return None
+        dist_cost = min(
+            1.0,
+            0.5 * (g_next / max(r_next, 1e-6))
+            + 0.5 * min(1.0, g_next / max(0.25 * scale, 1e-6)),
+        )
+    elif spawns is not None and attack_team in (1, 2) and (tf - start) <= float(spawn_window):
+        own_sp = spawns["attack"] if team == attack_team else spawns["defense"]
+        r_sp = run_reach(max(1.0, tf - start), scale, agent)
+        g_sp = _snap_geo_dist(own_sp, u_xy, r_sp, aspect, walls)
+        if g_sp is None:
+            return None
+        dist_cost = min(1.0, 0.4 + 0.6 * (g_sp / max(r_sp, 1e-6)))
+    else:
+        dist_cost = 0.85
+
+    total_cost = float(snap_w_face) * face_cost + float(snap_w_dist) * dist_cost + float(snap_w_color) * color_cost
+    return total_cost, dist_cost, color_cost
+
+
+def _roster_snap(
+    *,
+    unid_by_frame: list[tuple[float, list[dict]]],
+    frames: list[tuple[float, list[dict]]],
+    by: dict,
+    anchor_chains: dict,
+    deaths: dict | None,
+    roster: dict[int, list[str]] | list[tuple[int, str]] | None,
+    color_team: dict[str, int] | None,
+    start: float,
+    scale: float,
+    aspect: float,
+    icon_frac: float | None,
+    walls,
+    spawns: dict | None,
+    attack_team: int | None,
+    spawn_window: float,
+    snap_w_face: float,
+    snap_w_dist: float,
+    snap_w_color: float,
+    snap_max_cost: float,
+    snap_min_face: float,
+    snap_min_margin: float,
+    snap_min_yolo_conf: float,
+    snap_soft_rim: bool,
+    snap_max_gap: float,
+    snap_bidirectional: bool,
+    require_anchor: bool = False,
+    unidentified: list[dict] | None,
+    snapped: dict | None,
+) -> dict[tuple[int, str], list[tuple[float, float, float, float]]]:
+    """フレーム単位のロスター拘束ハンガリアン法で id=None 点を未確定生存選手へスナップする。"""
+    roster_keys: list[tuple[int, str]] = []
+    seen_rk: set[tuple[int, str]] = set()
+    if isinstance(roster, dict):
+        for tm in sorted(roster):
+            for ag in (roster.get(tm) or ()):
+                k = (int(tm), str(ag))
+                if k[0] in (1, 2) and k[1] and k not in seen_rk:
+                    seen_rk.add(k)
+                    roster_keys.append(k)
+    elif roster is not None:
+        for item in roster:
+            k = (int(item[0]), str(item[1]))
+            if k[0] in (1, 2) and k[1] and k not in seen_rk:
+                seen_rk.add(k)
+                roster_keys.append(k)
+    else:
+        for k in sorted(by):
+            if k not in seen_rk:
+                seen_rk.add(k)
+                roster_keys.append(k)
+        for k in sorted(deaths or ()):
+            if k[0] in (1, 2) and k[1] and k not in seen_rk:
+                seen_rk.add(k)
+                roster_keys.append(k)
+        for _tf, us in unid_by_frame:
+            for u in us:
+                for c in (u.get("face_candidates") or ()):
+                    tm, ag = c.get("team"), c.get("agent")
+                    if tm in (1, 2) and ag:
+                        k = (int(tm), str(ag))
+                        if k not in seen_rk:
+                            seen_rk.add(k)
+                            roster_keys.append(k)
+
+    team_color: dict[int, str] = {}
+    if color_team:
+        for c_name, tm in color_team.items():
+            if c_name in ("warm", "cool") and tm in (1, 2):
+                team_color[int(tm)] = str(c_name)
+    else:
+        votes: dict[int, dict[str, int]] = {1: {"warm": 0, "cool": 0}, 2: {"warm": 0, "cool": 0}}
+        for _tf, found_fr in frames:
+            for e_fr in (found_fr or ()):
+                tm, col = e_fr.get("team"), e_fr.get("color")
+                if e_fr.get("agent") and tm in (1, 2) and col in ("warm", "cool"):
+                    votes[int(tm)][str(col)] += 1
+        for tm in (1, 2):
+            if votes[tm]["warm"] > votes[tm]["cool"]:
+                team_color[tm] = "warm"
+            elif votes[tm]["cool"] > votes[tm]["warm"]:
+                team_color[tm] = "cool"
+
+    active_chains: dict[tuple[int, str], list] = {k: list(ch) for k, ch in anchor_chains.items()}
+    snapped_by_key: dict[tuple[int, str], list[tuple[float, float, float, float]]] = {}
+    dup_tol = 0.25 * float(icon_frac or 0.058)
+    big = 1e6
+
+    for tf, us in unid_by_frame:
+        confirmed_pts_t = [
+            (float(p[1]), float(p[2]))
+            for ch in active_chains.values()
+            for p in ch
+            if abs(float(p[0]) - tf) <= 0.5
+        ]
+        cand_u: list[dict] = []
+        for u in us:
+            y_conf = float(u.get("yolo_conf") or 0.0)
+            if y_conf < float(snap_min_yolo_conf):
+                if unidentified is not None:
+                    unidentified.append(_unid_entry(tf, start, u, "low_yolo_conf"))
+                continue
+            ux, uy = float(u["x"]), float(u["y"])
+            if any(_dist((ux, uy), cp, aspect) <= dup_tol for cp in confirmed_pts_t):
+                if unidentified is not None:
+                    unidentified.append(_unid_entry(tf, start, u, "dup_confirmed"))
+                continue
+            cand_u.append(u)
+
+        if not cand_u:
+            continue
+
+        rem_players: list[tuple[int, str]] = []
+        for k in roster_keys:
+            if require_anchor and not anchor_chains.get(k):
+                continue
+            cut = (deaths or {}).get(k)
+            if cut is not None and tf >= float(cut):
+                continue
+            if any(abs(float(p[0]) - tf) <= 0.5 for p in active_chains.get(k, ())):
+                continue
+            rem_players.append(k)
+
+        if not rem_players:
+            if unidentified is not None:
+                for u in cand_u:
+                    unidentified.append(_unid_entry(tf, start, u, "no_rem_players"))
+            continue
+
+        face_maps: list[dict[tuple[int, str], float]] = []
+        for u in cand_u:
+            fcs = u.get("face_candidates")
+            if fcs is not None:
+                fm = {
+                    (int(c["team"]), str(c["agent"])): float(c["score"])
+                    for c in fcs if c.get("team") in (1, 2) and c.get("agent")
+                }
+            else:
+                fm = {}
+                if u.get("guess"):
+                    for tm in ((int(u["team"]),) if u.get("team") in (1, 2) else (1, 2)):
+                        fm[(tm, str(u["guess"]))] = float(u.get("score") or 0.0)
+            face_maps.append(fm)
+
+        m_cnt, n_cnt = len(rem_players), len(cand_u)
+        cost_mat = np.full((m_cnt, n_cnt + m_cnt), big, dtype=float)
+        cost_mat[:, n_cnt:] = float(snap_max_cost)
+        cell_info: dict[tuple[int, int], tuple[float, float, float]] = {}
+
+        for pi, k in enumerate(rem_players):
+            team, agent = k
+            tc = team_color.get(team)
+            opp_tc = "cool" if tc == "warm" else ("warm" if tc == "cool" else None)
+            a_ch = active_chains.get(k, ())
+            n_ch = anchor_chains.get(k, ())
+            prev_candidates = [p for p in a_ch if float(p[0]) < tf - 1e-6 and tf - float(p[0]) <= float(snap_max_gap)]
+            prev_p = prev_candidates[-1] if prev_candidates else None
+            next_p = None
+            if snap_bidirectional:
+                next_candidates = [p for p in n_ch if float(p[0]) > tf + 1e-6 and float(p[0]) - tf <= float(snap_max_gap)]
+                next_p = next_candidates[0] if next_candidates else None
+
+            for ui, u in enumerate(cand_u):
+                s_face = face_maps[ui].get(k, 0.0)
+                if s_face < float(snap_min_face):
+                    continue
+                res = _snap_cell_cost(
+                    u=u, s_face=s_face, tf=tf, team=team, agent=agent, tc=tc, opp_tc=opp_tc,
+                    prev_p=prev_p, next_p=next_p, start=start, scale=scale, aspect=aspect,
+                    walls=walls, spawns=spawns, attack_team=attack_team, spawn_window=spawn_window,
+                    snap_w_face=snap_w_face, snap_w_dist=snap_w_dist, snap_w_color=snap_w_color,
+                    snap_soft_rim=snap_soft_rim,
+                )
+                if res is None:
+                    continue
+                total_cost, dist_cost, color_cost = res
+                cost_mat[pi, ui] = total_cost
+                cell_info[(pi, ui)] = (s_face, dist_cost, color_cost)
+
+        pairs = _solve_hungarian(cost_mat)
+        matched_col_cost: dict[int, float] = {}
+        for r_i, c_i in pairs:
+            if c_i < n_cnt and cost_mat[r_i, c_i] < float(snap_max_cost):
+                matched_col_cost[r_i] = float(cost_mat[r_i, c_i])
+            else:
+                matched_col_cost[r_i] = math.inf
+
+        accepted_u: set[int] = set()
+        reject_reasons: dict[int, str] = {}
+        for pi, ui in pairs:
+            if ui >= n_cnt:
+                continue
+            u = cand_u[ui]
+            c_val = float(cost_mat[pi, ui])
+            if c_val >= float(snap_max_cost):
+                reject_reasons[ui] = "infeasible" if c_val >= big * 0.5 else "below_snap_thr"
+                continue
+            if float(snap_min_margin) > 0.0:
+                sec_c = min(
+                    (float(cost_mat[pi2, ui]) for pi2 in range(m_cnt)
+                     if pi2 != pi and cost_mat[pi2, ui] < big * 0.5
+                     and matched_col_cost.get(pi2, math.inf) >= float(cost_mat[pi2, ui]) - 1e-9),
+                    default=math.inf,
+                )
+                if sec_c - c_val < float(snap_min_margin):
+                    reject_reasons[ui] = "snap_margin"
+                    continue
+            k = rem_players[pi]
+            s_face, dist_cost, color_cost = cell_info[(pi, ui)]
+            pt = (tf, float(u["x"]), float(u["y"]), max(round(s_face, 2), 0.50))
+            snapped_by_key.setdefault(k, []).append(pt)
+            ch_list = active_chains.setdefault(k, [])
+            ch_list.append(pt)
+            ch_list.sort(key=lambda x: float(x[0]))
+            accepted_u.add(ui)
+            if snapped is not None:
+                snapped.setdefault(k, []).append({
+                    "t": round(tf - start, 1),
+                    "x": round(float(u["x"]), 4),
+                    "y": round(float(u["y"]), 4),
+                    "cost": round(c_val, 4),
+                    "face": round(s_face, 3),
+                    "dist_cost": round(dist_cost, 3),
+                    "color_cost": round(color_cost, 3),
+                    "color": u.get("color"),
+                    "yolo_conf": u.get("yolo_conf"),
+                })
+
+        if unidentified is not None:
+            for ui, u in enumerate(cand_u):
+                if ui in accepted_u:
+                    continue
+                if ui in reject_reasons:
+                    rsn = reject_reasons[ui]
+                else:
+                    # ダミー列 (snap_max_cost < big) への退避で未割当となった候補は列最小コストから理由を確定する
+                    min_c = float(cost_mat[:, ui].min()) if m_cnt > 0 else big
+                    rsn = "infeasible" if min_c >= big * 0.5 else "below_snap_thr"
+                unidentified.append(_unid_entry(tf, start, u, rsn))
+
+    return snapped_by_key
+
+
 def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scale: float,
           every: float | None = BUILD_EVERY,
           aspect: float = 1.0, deaths: dict | None = None, fixed: dict | None = None, skip=None,
@@ -812,7 +1220,23 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
           unknown_reasons: dict | None = None,
           lone_spatial_gap: float | None = None,
           lone_spatial_dist: float | None = None,
-          ability_jump_run_pad: bool = False) -> dict:
+          ability_jump_run_pad: bool = False,
+          roster: dict[int, list[str]] | list[tuple[int, str]] | None = None,
+          color_team: dict[str, int] | None = None,
+          unidentified: list[dict] | None = None,
+          snapped: dict | None = None,
+          roster_snap: bool = False,
+          snap_w_face: float = 0.45,
+          snap_w_dist: float = 0.35,
+          snap_w_color: float = 0.20,
+          snap_max_cost: float = 0.55,
+          snap_min_face: float = 0.42,
+          snap_min_margin: float = 0.0,
+          snap_min_yolo_conf: float = 0.25,
+          snap_soft_rim: bool = True,
+          snap_max_gap: float = 12.0,
+          snap_bidirectional: bool = True,
+          snap_rechain: bool = False) -> dict:
     """1 ラウンドぶんの照合結果 [(時刻, agents.match の結果)] から、エージェントごとの軌跡。
     返り値 {(team, agent): [(開始からの秒, x, y, conf, src)]}。src は det / interp / tp（採用した跳躍の着地）。
     deaths: {(team, agent): 死んだ時刻} があれば、その時刻以降の検出は鎖に入れず、格子もそこで切る。
@@ -842,6 +1266,12 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
     by = _dets_by_key(frames, icon_frac, aspect)
     out = {}
     missed = []
+    anchor_chains: dict = {}
+    anchor_jumps: dict = {}
+    anchor_use_lone: dict = {}
+    anchor_cuts: dict = {}
+    anchor_dets_base: dict = {}
+    anchor_rivals: dict = {}
     has_spawns = bool(spawns and attack_team in (1, 2) and "attack" in spawns and "defense" in spawns)
     if anchor_teams and has_spawns:
         _anchor_teams(by, start, spawns, attack_team, aspect, swapped)
@@ -851,7 +1281,7 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
         times.append(start + e)
         e += every
 
-    def finalize(key, ch, jp, cut, use_lone):
+    def finalize(key, ch, jp, cut, use_lone, record_anchor=False):
         ts = [t for t in times if cut is None or t < cut]
 
         def reach(dt, _a=key[1]):
@@ -879,6 +1309,16 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
                 if uk:
                     unknown_reasons[key] = uk
             return False
+        if record_anchor:
+            # 格子時刻上で drop_outliers / lone_points に置換・除外された点は確定アンカーから外し out[key] と整合させる
+            # （5秒格子等の間引き時でも格子外 1 秒点は位置連続性アンカーとして保持する）
+            ts_set = {round(float(t), 6) for t in ts}
+            det_ts = {round(float(p[0]), 6) for p in pts if p[4] in ("det", "tp")}
+            ch_eff = [p for p in ch if (round(float(p[0]), 6) not in ts_set) or (round(float(p[0]), 6) in det_ts)]
+            if ch_eff:
+                anchor_chains[key] = ch_eff
+                anchor_jumps[key] = jp
+                anchor_use_lone[key] = use_lone
         if fx and fixed is not None:
             fixed[key] = [round(t - start, 1) for t in fx]
         if jp and jumps is not None:
@@ -909,15 +1349,18 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
             dets = drop_early_enemy(dets, start, early_enemy_sec, own_sp, en_sp,
                                     aspect=aspect, ults=(ults or {}).get(key))
         dets_base = dets
+        anchor_cuts[key] = cut
+        anchor_dets_base[key] = dets_base
         if gap is not None and lone_score is not None:
             dets = drop_lone_weak(dets, gap, lone_score, max_span=lone_span,
                                   scale=scale, agent=key[1], aspect=aspect,
                                   spatial_gap=lone_spatial_gap, spatial_dist=lone_spatial_dist)
         rivals = [d[:3] for d in by.get((3 - key[0], key[1]), [])]
+        anchor_rivals[key] = rivals
         ch, jp = chain_and_jumps(dets, scale, agent=key[1], aspect=aspect, rules=table.get(key[1], {}),
                                  ults=(ults or {}).get(key), rivals=rivals, walls=walls,
                                  ability_jump_run_pad=ability_jump_run_pad)
-        if not ch or not finalize(key, ch, jp, cut, True):
+        if not ch or not finalize(key, ch, jp, cut, True, record_anchor=True):
             if rescue_missing and dets_base:
                 missed.append((key, dets_base, cut, rivals))
 
@@ -927,10 +1370,101 @@ def build(frames: list[tuple[float, list[dict]]], start: float, end: float, scal
                                      rules=table.get(key[1], {}), ults=(ults or {}).get(key),
                                      rivals=rivals, walls=walls,
                                      ability_jump_run_pad=ability_jump_run_pad)
-            if ch and finalize(key, ch, jp, cut, False):
+            if ch and finalize(key, ch, jp, cut, False, record_anchor=True):
                 if rescued is not None:
                     rescued[key] = stage
                 break
+
+    unid_by_frame: list[tuple[float, list[dict]]] = []
+    for t_fr, found_fr in sorted(frames, key=lambda x: float(x[0])):
+        tf = float(t_fr)
+        if tf < start - 1e-6 or tf > end + 1e-6:
+            continue
+        us = [e_u for e_u in (found_fr or []) if e_u.get("agent") is None]
+        if us:
+            unid_by_frame.append((tf, us))
+
+    if not roster_snap:
+        if unidentified is not None:
+            for tf, us in unid_by_frame:
+                for u in us:
+                    unidentified.append(_unid_entry(tf, start, u, str(u.get("reason") or "unidentified")))
+    elif unid_by_frame:
+        snapped_by_key = _roster_snap(
+            unid_by_frame=unid_by_frame,
+            frames=frames,
+            by=by,
+            anchor_chains=anchor_chains,
+            deaths=deaths,
+            roster=roster,
+            color_team=color_team,
+            start=start,
+            scale=scale,
+            aspect=aspect,
+            icon_frac=icon_frac,
+            walls=walls,
+            spawns=spawns if has_spawns else None,
+            attack_team=attack_team,
+            spawn_window=spawn_window,
+            snap_w_face=snap_w_face,
+            snap_w_dist=snap_w_dist,
+            snap_w_color=snap_w_color,
+            snap_max_cost=snap_max_cost,
+            snap_min_face=snap_min_face,
+            snap_min_margin=snap_min_margin,
+            snap_min_yolo_conf=snap_min_yolo_conf,
+            snap_soft_rim=snap_soft_rim,
+            snap_max_gap=snap_max_gap,
+            snap_bidirectional=snap_bidirectional,
+            require_anchor=not snap_rechain,
+            unidentified=unidentified,
+            snapped=snapped,
+        )
+        for key, s_pts in snapped_by_key.items():
+            if not s_pts:
+                continue
+            if not snap_rechain and not anchor_chains.get(key):
+                continue
+            cut = (deaths or {}).get(key)
+            if fixed is not None:
+                fixed.pop(key, None)
+            if jumps is not None:
+                jumps.pop(key, None)
+            if interp_kind is not None:
+                interp_kind.pop(key, None)
+            if unknown_reasons is not None:
+                unknown_reasons.pop(key, None)
+            if snap_rechain:
+                base_dets = list(anchor_dets_base.get(key) or ())
+                for st_t, st_x, st_y, st_sc in s_pts:
+                    base_dets.append((st_t, st_x, st_y, max(st_sc, 0.58), 0.0))
+                if gap is not None and lone_score is not None:
+                    cand_dets = drop_lone_weak(
+                        base_dets, gap, lone_score, max_span=lone_span,
+                        scale=scale, agent=key[1], aspect=aspect,
+                        spatial_gap=lone_spatial_gap, spatial_dist=lone_spatial_dist,
+                    )
+                else:
+                    cand_dets = base_dets
+                rivals = anchor_rivals.get(key) or [d[:3] for d in by.get((3 - key[0], key[1]), [])]
+                ch2, jp2 = chain_and_jumps(
+                    cand_dets, scale, agent=key[1], aspect=aspect, min_score=0.45,
+                    rules=table.get(key[1], {}), ults=(ults or {}).get(key),
+                    rivals=rivals, walls=walls, ability_jump_run_pad=ability_jump_run_pad,
+                )
+                if not ch2 or not finalize(key, ch2, jp2, cut, False):
+                    if key in anchor_chains:
+                        finalize(key, anchor_chains[key], anchor_jumps.get(key, []), cut, anchor_use_lone.get(key, True))
+            else:
+                merged_map: dict[int, tuple[float, float, float, float]] = {}
+                for pt in anchor_chains.get(key, ()):
+                    merged_map[int(round(float(pt[0]) * 1000))] = tuple(pt[:4])
+                for pt in s_pts:
+                    tk_ms = int(round(float(pt[0]) * 1000))
+                    if tk_ms not in merged_map:
+                        merged_map[tk_ms] = tuple(pt[:4])
+                merged_ch = [merged_map[k_ms] for k_ms in sorted(merged_map)]
+                finalize(key, merged_ch, anchor_jumps.get(key, []), cut, anchor_use_lone.get(key, False))
     if unknown_reasons is not None:
         for key in by:
             if key not in out and key not in unknown_reasons:

@@ -25,10 +25,12 @@ def normalize(tracks: dict) -> dict:
     out: dict = {}
     for k, v in (tracks or {}).items():
         if isinstance(k, tuple):
-            out[(int(k[0]), str(k[1]))] = v
+            if k[0] in (1, 2, "1", "2") and k[1] and k[1] not in ("None", "?"):
+                out[(int(k[0]), str(k[1]))] = v
         elif isinstance(v, dict):
             for agent, pts in v.items():
-                out[(int(k), str(agent))] = pts
+                if agent and agent not in ("None", "?"):
+                    out[(int(k), str(agent))] = pts
     return {key: sorted(((float(p[0]), float(p[1]), float(p[2]), float(p[3]), str(p[4])) for p in pts),
                         key=lambda p: p[0])
             for key, pts in out.items() if pts}
