@@ -182,12 +182,12 @@ def _score_causes_round(cst: dict, trk: dict, saved_trk: dict | None,
             gx, gy = gt_at_t[key]
             fr = frame_by_t.get(t) or {}
             found = fr.get("found") or []
-            if any((int(f["team"]), f["agent"]) != key
+            if any(f.get("agent") and f.get("team") is not None and (int(f["team"]), f["agent"]) != key
                    and math.hypot(gx - float(f["x"]), gy - float(f["y"])) <= d_thresh
                    for f in found):
                 cst["margin"] += 1
                 continue
-            if not any(math.hypot(gx - float(f["x"]), gy - float(f["y"])) <= d_thresh
+            if not any(f.get("agent") and math.hypot(gx - float(f["x"]), gy - float(f["y"])) <= d_thresh
                        for f in found):
                 cst["no_candidate"] += 1
                 unassigned = fr.get("unassigned") or []
@@ -467,7 +467,10 @@ def match_localized(gt_pts: list[dict], pred_pts: list[dict], tol: float) -> dic
         gt_groups.setdefault((int(g["team"]), _norm_agent_name(g.get("agent"))), []).append(gi)
     pred_groups: dict[tuple[int, str], list[int]] = {}
     for pj, p in enumerate(pred_pts):
-        pred_groups.setdefault((int(p["team"]), _norm_agent_name(p.get("agent"))), []).append(pj)
+        ag_n = _norm_agent_name(p.get("agent"))
+        tm_v = p.get("team")
+        if tm_v is not None and ag_n:
+            pred_groups.setdefault((int(tm_v), ag_n), []).append(pj)
 
     for key, g_idxs in gt_groups.items():
         p_idxs = pred_groups.get(key)

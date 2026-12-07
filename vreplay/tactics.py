@@ -1517,7 +1517,10 @@ def board_png(base: np.ndarray, entries: list[dict], icons: dict, path: Path, to
         if xy is None:
             continue
         x, y = int(round(xy[0])), int(round(xy[1]))
-        col = (60, 60, 230) if e.get("color") == "warm" else (200, 180, 30)
+        col = ((60, 60, 230) if e.get("color") == "warm"
+               else (200, 180, 30) if e.get("color") == "cool"
+               else (0, 210, 255) if e.get("color") == "yellow"
+               else (160, 160, 160))
         ic = icons.get(e.get("agent"))
         if ic is not None:
             t = cv2.resize(ic, (2 * R, 2 * R))
@@ -1557,7 +1560,8 @@ def _agent_match_params(cfg: dict) -> dict:
             "yolo_merge_dist", "yolo_model_path", "yolo_face_search", "yolo_trust_cand",
             "yolo_ability_conf", "yolo_ability_dist", "yolo_ability_max_score", "spike_guard",
             "yolo_crowded_only", "yolo_rescue_conf", "yolo_rescue_thr", "yolo_rescue_margin",
-            "yolo_rescue_std", "yolo_hi_margin_conf", "yolo_hi_margin", "yolo_hi_score")
+            "yolo_rescue_std", "yolo_hi_margin_conf", "yolo_hi_margin", "yolo_hi_score",
+            "keep_unidentified", "yolo_unid_conf", "soft_rim_color", "soft_rim_penalty")
     return {k: am[k] for k in keys if k in am}
 
 
@@ -1614,7 +1618,19 @@ def _track_params(cfg: dict) -> dict:
             "pre_hold": num("pre_hold", None),
             "lone_spatial_gap": num("lone_spatial_gap", None),
             "lone_spatial_dist": num("lone_spatial_dist", None),
-            "ability_jump_run_pad": bool(tk.get("ability_jump_run_pad", False))}
+            "ability_jump_run_pad": bool(tk.get("ability_jump_run_pad", False)),
+            "roster_snap": bool(tk.get("roster_snap", False)),
+            "snap_w_face": float(tk.get("snap_w_face", 0.45)),
+            "snap_w_dist": float(tk.get("snap_w_dist", 0.35)),
+            "snap_w_color": float(tk.get("snap_w_color", 0.20)),
+            "snap_max_cost": float(tk.get("snap_max_cost", 0.55)),
+            "snap_min_face": float(tk.get("snap_min_face", 0.42)),
+            "snap_min_margin": float(tk.get("snap_min_margin", 0.0)),
+            "snap_min_yolo_conf": float(tk.get("snap_min_yolo_conf", 0.25)),
+            "snap_soft_rim": bool(tk.get("snap_soft_rim", True)),
+            "snap_max_gap": float(tk.get("snap_max_gap", 12.0)),
+            "snap_bidirectional": bool(tk.get("snap_bidirectional", True)),
+            "snap_rechain": bool(tk.get("snap_rechain", False))}
 
 
 def _spawns_of(placed: list[dict] | None) -> dict[str, tuple[float, float]]:
@@ -1714,7 +1730,7 @@ def _agent_positions(cfg, meta, keep, agent_teams, color_team, mask, reg, placed
             ents.append({"agent": f["agent"], "team": f["team"], "x": round(f["x"], 4), "y": round(f["y"], 4),
                          "zone": zone, "callout": (f"{zone} {c['name']}" if c and zone in SITE_SUPERS else
                                                     (c["name"] if c else "?")),
-                         "score": round(f["score"], 2), "color": team_color.get(f["team"]),
+                         "score": round(f["score"], 2), "color": team_color.get(f["team"]) or f.get("color"),
                          "rim": f.get("rim")})
         out.setdefault(str(n), {})[label] = ents
         rt = round_tac.get(n)
@@ -1766,7 +1782,7 @@ def _dump_sheets(tiles: list, d: Path, per: int = 12, cols: int = 3) -> None:
             for f in found:
                 x, y = int(f["x"] * w), int(f["y"] * h)
                 cv2.circle(img, (x, y), 12, (0, 220, 0), 2, cv2.LINE_AA)
-                label = f"{f.get('agent')} {f['score']:.2f}"
+                label = f"{f.get('agent') or '?'} {f['score']:.2f}"
                 cv2.putText(img, label, (x + 6, y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 0), 3, cv2.LINE_AA)
                 cv2.putText(img, label, (x + 6, y - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1, cv2.LINE_AA)
             for r in dbg:
@@ -2019,6 +2035,7 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
         jumps: dict = {}
         interp_kind_d: dict = {}
         unknown_reasons_d: dict = {}
+        unid_d: list = []
         side1 = _canon(rt.get("side1"))
         atk_team = 1 if side1 == ATTACK else 2 if side1 == DEFENSE else None
         trk = TR.build(found, start, float(rt["end"]), scale, every=every, aspect=aspect,
@@ -2040,22 +2057,47 @@ def _agent_tracks(cfg, keep_trk, keep, agent_teams, color_team, mask, reg, place
                        unknown_reasons=unknown_reasons_d,
                        lone_spatial_gap=tk["lone_spatial_gap"],
                        lone_spatial_dist=tk["lone_spatial_dist"],
-                       ability_jump_run_pad=tk["ability_jump_run_pad"])
+                       ability_jump_run_pad=tk["ability_jump_run_pad"],
+                       roster=agent_teams,
+                       color_team=ct_fn(n),
+                       unidentified=unid_d,
+                       roster_snap=tk["roster_snap"],
+                       snap_w_face=tk["snap_w_face"],
+                       snap_w_dist=tk["snap_w_dist"],
+                       snap_w_color=tk["snap_w_color"],
+                       snap_max_cost=tk["snap_max_cost"],
+                       snap_min_face=tk["snap_min_face"],
+                       snap_min_margin=tk["snap_min_margin"],
+                       snap_min_yolo_conf=tk["snap_min_yolo_conf"],
+                       snap_soft_rim=tk["snap_soft_rim"],
+                       snap_max_gap=tk["snap_max_gap"],
+                       snap_bidirectional=tk["snap_bidirectional"],
+                       snap_rechain=tk["snap_rechain"])
+        def _zone_callout(x: float, y: float) -> tuple[str, str]:
+            c = MM.region_of(reg, placed, x, y) if reg else None
+            if c is None:
+                c, dist = MM.nearest(placed, x, y, aspect)
+                if dist > 0.18:
+                    c = None
+            zone = zone_of(c)
+            callout = f"{zone} {c['name']}" if c and zone in SITE_SUPERS else (c["name"] if c else "?")
+            return zone, callout
+
         out: dict = {}
         for (team, agent), pts in trk.items():
             lst = []
             for e, x, y, conf, src in pts:
-                c = MM.region_of(reg, placed, x, y) if reg else None
-                if c is None:
-                    c, dist = MM.nearest(placed, x, y, aspect)
-                    if dist > 0.18:
-                        c = None
-                zone = zone_of(c)
-                callout = f"{zone} {c['name']}" if c and zone in SITE_SUPERS else (c["name"] if c else "?")
+                zone, callout = _zone_callout(x, y)
                 lst.append([e, x, y, conf, src, zone, callout])
             out.setdefault(str(team), {})[agent] = lst
             n_pts += len(lst)
         rt["tracks"] = out
+        if unid_d:
+            for u in unid_d:
+                uz, uc = _zone_callout(float(u["x"]), float(u["y"]))
+                u["zone"] = uz
+                u["callout"] = uc
+            rt["tracks_unidentified"] = unid_d
         if fixed:                                   # 孤立した外れ値として前後の中点に置き換えた点（開始からの秒）
             rt["tracks_fixed"] = {f"{tm}:{ag}": es for (tm, ag), es in sorted(fixed.items())}
         if jumps:                                   # 採用した跳躍（開始からの秒）
@@ -2098,6 +2140,23 @@ def _snaps(round_tac: dict, by_sample: dict, by_sample_area: dict, start_by_n: d
                     for agent, p in pts:
                         zs[p[5]] += 1
                         ar[area_name(p[5], p[6]) or p[5]] += 1
+                    unid_pts = []
+                    for u in (rt.get("tracks_unidentified") or []):
+                        if u.get("team") != team or u.get("reason") in ("dup_confirmed", "low_yolo_conf"):
+                            continue
+                        if abs(float(u["t"]) - e) > 0.55:
+                            continue
+                        ux, uy = float(u["x"]), float(u["y"])
+                        if any(math.hypot(ux - float(p[1]), uy - float(p[2])) <= 0.02 for _, p in pts):
+                            continue
+                        if any(math.hypot(ux - float(q["x"]), uy - float(q["y"])) <= 0.02 for q in unid_pts):
+                            continue
+                        unid_pts.append(u)
+                    for u in unid_pts[:max(0, 5 - len(pts))]:
+                        uz = u.get("zone") or "?"
+                        uc = u.get("callout") or "?"
+                        zs[uz] += 1
+                        ar[area_name(uz, uc) or uz] += 1
                     snap[str(team)] = {"zones": dict(zs), "areas": dict(ar), "src": "agents",
                                        "who": {agent: area_name(p[5], p[6]) or p[5] for agent, p in pts}}
                     continue

@@ -515,6 +515,7 @@ cycles:
 キルフィードで死亡が分かった選手の死亡 1 秒後以降の検出は使わず、前後から 4 秒以上離れた孤立した弱い検出は軌跡にしません（`tactics.track`）。
 `tactics.match_dump: 1` で照合の生の結果を `_tactics/agents_dump/match_dump.json` に書き出せます（軌跡の指標は `vreplay/track_metrics.py`）。
 ONNX 位置検出器の接続（`tactics.yolo_enabled`）と設置物・死亡マーカー除外ガードは、段階2の判定が No-Go のため既定 `false`（無効）のままです。
+ID 未確定位置点の保持（`tactics.agent_match.keep_unidentified`）とロスター拘束スナップ（`tactics.track.roster_snap`）・縁色ソフト化（`soft_rim_color`）も段階3a 検証用として既定 `false` で実装しています（詳細は `docs/tasks/accuracy-stage3a.md`）。
 `tactics.track_every`（0 で止める）・`tactics.snap_every`・`video.minimap_quality` で変えられます。
 
 ### スクリムの動画

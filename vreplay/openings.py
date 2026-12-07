@@ -113,6 +113,8 @@ def _split_teams(round_: dict) -> tuple[dict, dict]:
     atk, dfn = {}, {}
     for key, tr in (round_.get("tracks") or {}).items():
         team, _, agent = str(key).partition(":")
+        if not agent or agent in ("None", "?"):
+            continue
         (atk if team == atk_team else dfn)[agent] = _series(tr)
     return atk, dfn
 

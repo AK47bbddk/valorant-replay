@@ -127,6 +127,19 @@ tactics:
     lone_spatial_gap: 10.0   # 時間孤立点でも強アンカーと空間整合（この秒数以内かつ lone_spatial_dist*scale 以内）なら残す
     lone_spatial_dist: 0.15  # 空間支持付き孤立判定の最大距離（scale 比）
     ability_jump_run_pad: true  # 能力跳躍ルール（dt > 1s）の距離上限に走り移動ぶんを許容
+    # accuracy-stage3a：ロスター拘束スナップ（既定 OFF。keep_unidentified と併用）
+    roster_snap: false           # ID 未確定位置点をロスター拘束・ハンガリアン法で未確定生存選手へスナップするか
+    snap_w_face: 0.45            # スナップコストの顔スコア重み
+    snap_w_dist: 0.35            # スナップコストの位置連続性重み
+    snap_w_color: 0.20           # スナップコストのチーム色一致重み
+    snap_max_cost: 0.55          # スナップを許容する最大総コスト（以上は不明のまま残す）
+    snap_min_face: 0.42          # スナップ候補とする最小顔スコア（0.42 で 5s CL-R +3.34pt・CL-P +0.06pt）
+    snap_min_margin: 0.0         # スナップ先の次点候補選手との最小コスト差
+    snap_min_yolo_conf: 0.25     # スナップに使う id=None 点の最小 YOLO 信頼度
+    snap_soft_rim: true          # スナップ時に縁色不一致を硬い除外でなくコストペナルティとして扱うか
+    snap_max_gap: 12.0           # 前後アンカー探索の最大時間ギャップ（秒）
+    snap_bidirectional: true     # 前方だけでなく後方の確定アンカーとの連続性も参照するか
+    snap_rechain: false          # スナップ点を chain_and_jumps で再最適化するか（false なら直接マージ）
   jump:                      # accuracy-stage1-r1：Yoru/Omen/Chamber 規則上書き（ability_jump_run_pad併用で dev130 CL-R +0.27pt, CL-P +0.20pt）
     Yoru:
       gatecrash:
@@ -199,6 +212,12 @@ tactics:
     yolo_hi_margin_conf: 0.70    # 高信頼 YOLO＋高顔スコア時の margin 緩和下限（null で切。union 評価時は margin_pair: true 併用）
     yolo_hi_margin: 0.02         # 高信頼 YOLO＋高顔スコア時の必要差下限
     yolo_hi_score: 0.68          # yolo_hi_margin 適用に必要な顔スコア下限
+    # accuracy-stage3a：ID 未確定位置点の保持と縁色ソフト化（既定 OFF）
+    # 推奨 Stage 3a 併用プリセット（stage2b_combined 上へ重ねる）: keep_unidentified: true, yolo_unid_conf: 0.25, soft_rim_color: false, roster_snap: true, snap_soft_rim: true, snap_min_face: 0.42（評価時は 0.15 キャッシュへ snap_min_yolo_conf=0.25 を適用。スナップ下限は 0.25 で同一、tracks_unidentified 残余件数のみ 0.25 でさらに減少）
+    keep_unidentified: false     # 顔照合で落ちた高信頼 YOLO 位置点を id=None として保持するか
+    yolo_unid_conf: 0.25         # id=None として保持する YOLO 信頼度下限
+    soft_rim_color: false        # 1 段目 match で縁色不一致を硬い除外でなくソフトペナルティとして扱うか
+    soft_rim_penalty: 0.25       # soft_rim_color 有効時の縁色不一致ペナルティ係数
   # 時系列の照合前の統合（recall4 第4手）：同じラウンドの前後 window 秒で点が strong 以上の検出を prior にし、
   # 近くの候補の点に bonus を足して照合し直す（search なら見失った位置の周りを thr−relax で探し直す）。
   # 照合をもう 1 回やるので、prior のあるフレームの照合時間が約 2 倍。評価の結果は PROMPT.md
