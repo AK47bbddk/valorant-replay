@@ -185,6 +185,20 @@ tactics:
     yolo_model_path: null    # ONNX ファイルの明示パス（null なら VREPLAY_YOLO_ONNX → 既定候補を探索）
     yolo_face_search: true   # yolo_only モードで face_search（全画面顔照合）を併用するか
     yolo_trust_cand: false   # true で YOLO 由来候補の filled/flat 除外をスキップ（比較用。既定 false）
+    # accuracy-stage2b：トラップ/スパイク除外ガード＆②閾値未満救済（yolo_enabled: true 側で検証、本番既定 OFF 維持）
+    # 推奨 YOLO 併用プリセット（stage2b_combined）: yolo_enabled: true, yolo_mode: "union", yolo_conf: 0.15, margin_pair: true, spike_guard: true
+    yolo_ability_conf: 0.50      # YOLO ability_other による設置物除外の信頼度下限（null で切。yolo_enabled: true 時のみ有効）
+    yolo_ability_dist: 0.85      # ability_other 除外の距離上限（D 比）
+    yolo_ability_max_score: 0.75 # 顔スコアがこの値以上ならトラップ近傍でも本物として保護
+    spike_guard: false           # 非 CCOEFF 構造ガード：スパイク除外（非 YOLO 本番経路維持のため既定 false、YOLO 有効化時に true）
+    yolo_crowded_only: true      # union で弱いテンプレート雑音による YOLO 候補の偽 crowded 化を防止
+    yolo_rescue_conf: 0.55       # 高信頼 YOLO 候補の救済下限（null で切。stage2b: CL-R 83.63%→84.68%, CL-P 89.29%→90.24%）
+    yolo_rescue_thr: 0.50        # yolo_rescue 救済時の顔スコア下限
+    yolo_rescue_margin: 0.06     # yolo_rescue 救済時の exclude=kept 差下限
+    yolo_rescue_std: 12.0        # yolo_rescue 救済時の顔内標準偏差下限
+    yolo_hi_margin_conf: 0.70    # 高信頼 YOLO＋高顔スコア時の margin 緩和下限（null で切。union 評価時は margin_pair: true 併用）
+    yolo_hi_margin: 0.02         # 高信頼 YOLO＋高顔スコア時の必要差下限
+    yolo_hi_score: 0.68          # yolo_hi_margin 適用に必要な顔スコア下限
   # 時系列の照合前の統合（recall4 第4手）：同じラウンドの前後 window 秒で点が strong 以上の検出を prior にし、
   # 近くの候補の点に bonus を足して照合し直す（search なら見失った位置の周りを thr−relax で探し直す）。
   # 照合をもう 1 回やるので、prior のあるフレームの照合時間が約 2 倍。評価の結果は PROMPT.md
