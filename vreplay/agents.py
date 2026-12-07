@@ -21,6 +21,8 @@ from urllib.request import urlopen
 import cv2
 import numpy as np
 
+from . import icon_cls_onnx as _IC
+
 API = "https://valorant-api.com/v1/agents?isPlayableCharacter=true"
 # アイコンの縁の色。放送や圧縮で彩度が落ちるので広め（青緑は H≈85、背景の青 H≈115 は含めない）
 WARM = [((0, 50, 80), (12, 255, 255)), ((165, 50, 80), (179, 255, 255))]
@@ -510,6 +512,12 @@ def _face_std(img: np.ndarray, x: float, y: float, D: float) -> float:
     return float(g[disc].std())
 
 
+def _guard_score(e: dict) -> float:
+    """背景・負テンプレート等の既存ガードが参照する元の CCOEFF テンプレートスコアを返す。"""
+    ts = e.get("tmpl_score")
+    return float(e.get("score") or 0.0) if ts is None else float(ts)
+
+
 def _assign(scores: np.ndarray) -> list[tuple[int, int]]:
     """行（アイコンの候補）と列（エージェント）の、合計が最大になる 1 対 1 の組。"""
     n, m = scores.shape
@@ -569,7 +577,12 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
           yolo_hi_margin_conf: float | None = None, yolo_hi_margin: float = 0.03,
           yolo_hi_score: float = 0.68,
           keep_unidentified: bool = False, yolo_unid_conf: float = 0.25,
-          soft_rim_color: bool = False, soft_rim_penalty: float = 0.25) -> list[dict]:
+          soft_rim_color: bool = False, soft_rim_penalty: float = 0.25,
+          icon_cls_enabled: bool = False, icon_cls_mode: str = "fusion",
+          icon_cls_model_path: str | Path | None = None, icon_cls_session=None,
+          icon_cls_weight: float = 0.50, icon_cls_temperature: float | None = None,
+          icon_cls_yolo_only: bool = True, icon_cls_min_yolo_conf: float = 0.25,
+          icon_cls_min_tmpl: float | None = 0.15, icon_cls_min_prob: float | None = None) -> list[dict]:
     """ミニマップ 1 枚で、誰がどこにいるか。
     ① 縁の輪（暖色・寒色・観戦中の黄色）から、アイコンらしい場所の候補を多めに拾う（重なったアイコンも
        拾えるよう、近い候補も残す）
@@ -626,6 +639,9 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
     yolo_mode_norm = str(yolo_mode).lower()
     if yolo_enabled and yolo_mode_norm not in ("yolo_only", "union"):
         raise ValueError(f"Unsupported yolo_mode: {yolo_mode!r} (expected 'yolo_only' or 'union')")
+    icon_cls_mode_norm = str(icon_cls_mode).lower()
+    if icon_cls_enabled and icon_cls_mode_norm not in ("fusion", "rescue_only", "replace"):
+        raise ValueError(f"Unsupported icon_cls_mode: {icon_cls_mode!r} (expected 'fusion', 'rescue_only', or 'replace')")
     H, W = img.shape[:2]
     D = icon_frac * H
     team_color = {t: c for c, t in color_team.items()}
@@ -709,7 +725,98 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
     else:
         face = np.zeros((0, len(ags)))
         S = np.zeros((0, len(slots)))
+    face_tmpl = face.copy()
+    S_tmpl = S.copy()
+
+    def team_agents(f) -> list[str]:
+        """その候補を照合してよいエージェント（縁がチーム色なら同じチーム、黄色なら 10 人全員）。"""
+        if f["color"] == "yellow":
+            return ags
+        t = color_team.get(f["color"])
+        if t is None:
+            return ags
+        return [a for a in dict.fromkeys(teams.get(t) or []) if a in icons]
+
+    cls_used = [False] * len(cands)
+    cls_prob_slot = np.full(S.shape, np.nan, dtype=np.float64)
+    cls_prob_match = np.full(S.shape, np.nan, dtype=np.float64)
+    S_unid = S_tmpl.copy()
+    S_fused_rescue = S_tmpl.copy()
+
+    if icon_cls_enabled and cands:
+        if icon_cls_yolo_only:
+            cls_idx = [
+                i for i, f in enumerate(cands)
+                if f.get("cand_source") == "yolo"
+                and float(f.get("yolo_conf") or 0.0) >= float(icon_cls_min_yolo_conf)
+            ]
+        else:
+            cls_idx = list(range(len(cands)))
+
+        if cls_idx:
+            cls_res = _IC.predict_logits(
+                img,
+                [cands[i]["px"] for i in cls_idx],
+                D,
+                session=icon_cls_session,
+                model_path=icon_cls_model_path,
+            )
+            if cls_res is None:
+                warnings.warn(
+                    "icon_cls_enabled=True ですが ONNX セッションが利用できないためテンプレート照合にフォールバックします",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            else:
+                logits_batch, ic_meta = cls_res
+                class_to_idx = ic_meta["class_to_idx"]
+                eff_temp = (
+                    float(icon_cls_temperature)
+                    if icon_cls_temperature is not None
+                    else float(ic_meta.get("temperature", 1.0))
+                )
+                w = 1.0 if icon_cls_mode_norm == "replace" else float(np.clip(icon_cls_weight, 0.0, 1.0))
+
+                def _fuse_cell(s_tmpl_val: float, s_clip_val: float, p_val: float) -> float:
+                    if icon_cls_mode_norm == "replace":
+                        return float(p_val)
+                    raw_f = (1.0 - w) * s_clip_val + w * p_val
+                    if icon_cls_min_tmpl is not None and s_tmpl_val < float(icon_cls_min_tmpl):
+                        return min(s_tmpl_val, raw_f)
+                    if icon_cls_min_prob is not None and p_val < float(icon_cls_min_prob):
+                        return min(s_tmpl_val, raw_f)
+                    return raw_f
+
+                for bi, i in enumerate(cls_idx):
+                    row = logits_batch[bi]
+                    p_match_map = _IC.masked_softmax(row, class_to_idx, ags, temperature=eff_temp)
+                    if p_match_map is None:
+                        continue
+                    f = cands[i]
+                    if f["color"] in ("warm", "cool") and not soft_rim_color:
+                        p_team_map = _IC.masked_softmax(row, class_to_idx, team_agents(f), temperature=eff_temp)
+                        if p_team_map is None:
+                            continue
+                    else:
+                        p_team_map = p_match_map
+
+                    for j, (t, a) in enumerate(slots):
+                        s_t = float(S_tmpl[i, j])
+                        s_t_clip = float(np.clip(s_t, 0.0, 1.0))
+                        pm = float(p_match_map[a])
+                        pt = float(p_team_map.get(a, pm))
+                        cls_prob_match[i, j] = pm
+                        cls_prob_slot[i, j] = pt
+                        S_unid[i, j] = _fuse_cell(s_t, s_t_clip, pm)
+                        fused_t = _fuse_cell(s_t, s_t_clip, pt)
+                        S_fused_rescue[i, j] = fused_t
+                        if icon_cls_mode_norm in ("fusion", "replace"):
+                            S[i, j] = fused_t
+                    cls_used[i] = True
+
     S_raw = S.copy()
+    slot_index = {(t, a): j for j, (t, a) in enumerate(slots)}
+    ag_to_idx = {a: k for k, a in enumerate(ags)}
     boosted = np.zeros(S.shape, bool)
     prior = [e for e in (prior or []) if e.get("agent") and e.get("team") in (1, 2)]
     run_mult: dict[str, float] = {}
@@ -728,23 +835,35 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                     S[i, j] += prior_bonus
                     boosted[i, j] = True
 
-    def team_agents(f) -> list[str]:
-        """その候補を照合してよいエージェント（縁がチーム色なら同じチーム、黄色なら 10 人全員）。"""
-        if f["color"] == "yellow":
-            return ags
-        t = color_team.get(f["color"])
-        if t is None:
-            return ags
-        return [a for a in dict.fromkeys(teams.get(t) or []) if a in icons]
+    def _score_for(i: int, a: str, t: int | None = None, *, rescue: bool = False) -> float:
+        if icon_cls_enabled and cls_used[i]:
+            if rescue and icon_cls_mode_norm == "rescue_only":
+                src = S_fused_rescue
+            elif icon_cls_mode_norm in ("fusion", "replace"):
+                src = S_raw
+            else:
+                src = None
+            if src is not None:
+                if t is not None and (t, a) in slot_index:
+                    return float(src[i, slot_index[(t, a)]])
+                if cands[i]["color"] in ("warm", "cool") and not soft_rim_color:
+                    t_c = color_team.get(cands[i]["color"])
+                    if t_c is not None and (t_c, a) in slot_index:
+                        return float(src[i, slot_index[(t_c, a)]])
+                for (st, sa), j in slot_index.items():
+                    if sa == a:
+                        return float(S_unid[i, j] if not rescue else src[i, j])
+        return float(face_tmpl[i, ag_to_idx[a]])
 
     def best(i):
         """候補 i でいちばん似ているエージェントと、その点・2 番目の点。"""
-        ks = [ags.index(a) for a in team_agents(cands[i]) if a in ags]
-        if not ks:
+        pool = [a for a in team_agents(cands[i]) if a in ag_to_idx]
+        if not pool:
             return None, -1.0, -1.0
-        k = max(ks, key=lambda kk: face[i, kk])
-        others = [face[i, kk] for kk in ks if kk != k]
-        return ags[k], float(face[i, k]), float(max(others) if others else -1.0)
+        a_best = max(pool, key=lambda a: _score_for(i, a))
+        best_sc = _score_for(i, a_best)
+        others = [_score_for(i, a) for a in pool if a != a_best]
+        return a_best, float(best_sc), float(max(others) if others else -1.0)
 
     def is_soft_yolo(i, t=None) -> bool:
         if not (soft_rim_color and cands[i].get("cand_source") == "yolo"):
@@ -753,38 +872,42 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
             return True
         return cands[i]["color"] != "yellow" and team_color.get(t) != cands[i]["color"]
 
-    def second_for(i, a, t, exclude=None) -> float:
+    def second_for(i, a, t, exclude=None, *, rescue: bool = False) -> float:
         """候補 i で、a 以外の照合先の顔の点の最大。exclude の (チーム, エージェント) は数に入れない。"""
         excl = exclude or set()
-        ks = []
+        vals = []
         allow_all = is_soft_yolo(i, t)
         pool = ags if allow_all else team_agents(cands[i])
         for a2 in pool:
-            if a2 == a or a2 not in ags:
+            if a2 == a or a2 not in ag_to_idx:
                 continue
             if allow_all:
                 if (t, a2) in excl or (color_team.get(cands[i]["color"]), a2) in excl:
                     continue
+                t_lookup = t if (t, a2) in slot_index else color_team.get(cands[i]["color"])
             elif cands[i]["color"] == "yellow":
                 if (t, a2) in excl:
                     continue
+                t_lookup = t
             elif (color_team.get(cands[i]["color"]), a2) in excl:
                 continue
-            ks.append(ags.index(a2))
-        return float(max((face[i, kk] for kk in ks), default=-1.0))
+            else:
+                t_lookup = color_team.get(cands[i]["color"])
+            vals.append(_score_for(i, a2, t_lookup, rescue=rescue))
+        return float(max(vals, default=-1.0))
 
     def faces_of(i) -> dict:
         """候補 i を照合してよいエージェント全員の点（debug 用。チーム色の縁ならそのチーム、黄色なら全員）。"""
-        return {a: float(face[i, ags.index(a)]) for a in team_agents(cands[i]) if a in ags}
+        return {a: _score_for(i, a) for a in team_agents(cands[i]) if a in ag_to_idx}
 
     def second_agent_of(i, allow_all: bool = False):
         """候補 i で 2 番目に似ているエージェント名（いなければ None。debug 用）。"""
         pool = ags if allow_all else team_agents(cands[i])
-        ks = [ags.index(a) for a in pool if a in ags]
-        if len(ks) < 2:
+        pool = [a for a in pool if a in ag_to_idx]
+        if len(pool) < 2:
             return None
-        ks.sort(key=lambda kk: face[i, kk], reverse=True)
-        return ags[ks[1]]
+        pool.sort(key=lambda a: _score_for(i, a), reverse=True)
+        return pool[1]
 
     # c. 重なりの印：ほかの候補（色は問わない）の中心が 1.0D 以内
     crowded = [False] * len(cands)
@@ -810,15 +933,15 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                     for a in ags}
 
     def filled_rescue_ok(i, f) -> bool:
-        """塗りつぶしの丸でも、いちばん似るエージェントの顔そのものがその色を多く含むなら救う。"""
+        """塗りつぶしの丸でも、いちばん似るエージェントの顔そのものがその色を多く含むなら救う（元のテンプレートスコア参照）。"""
         if tpl_fill is None:
             return False
-        cand_agents = [a for a in team_agents(f) if a in ags]
+        cand_agents = [a for a in team_agents(f) if a in ag_to_idx]
         if not cand_agents:
             return False
-        a_star = max(cand_agents, key=lambda a: face[i, ags.index(a)])
+        a_star = max(cand_agents, key=lambda a: face_tmpl[i, ag_to_idx[a]])
         return (tpl_fill[a_star].get(f["color"], 0.0) >= tpl_fill_min
-                and float(face[i, ags.index(a_star)]) >= filled_rescue)
+                and float(face_tmpl[i, ag_to_idx[a_star]]) >= filled_rescue)
 
     # 段階 3B：似ている 2 人のアイコン同士の似ている度合い（大きさ D、円の内側 0.42。同じ大きさなので 1×1）
     sim: dict = {}
@@ -909,10 +1032,25 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
 
     def det(i, j, t, a, sec, **extra) -> dict:
         f = cands[i]
-        e = {"agent": a, "team": t, "x": f["x"], "y": f["y"], "score": round(float(S_raw[i, j]), 2),
+        raw_sc = float(
+            S_fused_rescue[i, j]
+            if (icon_cls_enabled and cls_used[i] and icon_cls_mode_norm == "rescue_only"
+                and extra.get("tier") == "yolo_rescue")
+            else S_raw[i, j]
+        )
+        cur_sc = float(
+            S_fused_rescue[i, j]
+            if (icon_cls_enabled and cls_used[i] and icon_cls_mode_norm == "rescue_only"
+                and extra.get("tier") == "yolo_rescue")
+            else S[i, j]
+        )
+        e = {"agent": a, "team": t, "x": f["x"], "y": f["y"], "score": round(raw_sc, 2),
              "ring": f["ring"], "guess": a, "color": team_color.get(t, f["color"]),
              "rim": f["color"],              # 元の縁の色（warm / cool / yellow）。color はチーム色で上書きされる
-             "overlap": bool(crowded[i]), "margin": round(float(S[i, j]) - sec, 2)}
+             "overlap": bool(crowded[i]), "margin": round(cur_sc - sec, 2)}
+        if icon_cls_enabled and cls_used[i]:
+            e["tmpl_score"] = round(float(S_tmpl[i, j]), 3)
+            e["cls_prob"] = round(float(cls_prob_slot[i, j]), 3)
         if i in rescued:
             e["rescued"] = rescued[i]
         if boosted[i, j]:
@@ -924,16 +1062,22 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
     kept: set = set()                 # 残した (チーム, エージェント)
     margin_hold: list = []            # 1 周目で margin により保留した組
 
+    def _guard_cell(i: int, j: int) -> float:
+        """bg_ok / over_cap 用の元テンプレートスコア（prior ボーナス加算分は維持し、融合差分のみ除く）。"""
+        if not (icon_cls_enabled and cls_used[i]):
+            return float(S[i, j])
+        return float(S_tmpl[i, j]) + (float(S[i, j]) - float(S_raw[i, j]))
+
     def bg_ok(i, j) -> bool:
-        """段階 5：bg_mode="flag" で、動かない模様と重なる（bg >= 0.15）候補の確かめ。"""
+        """段階 5：bg_mode="flag" で、動かない模様と重なる（bg >= 0.15）候補の確かめ（元のテンプレートスコア参照）。"""
         if bg_mode != "flag" or cands[i].get("bg", 0.0) < 0.15:
             return True
         x, y = cands[i]["px"]
-        return float(S[i, j]) >= thr + 0.04 and _face_std(img, x, y, D) >= gray_face_std
+        return _guard_cell(i, j) >= thr + 0.04 and _face_std(img, x, y, D) >= gray_face_std
 
     def over_cap(i, j) -> bool:
-        """生存人数の上限を超えたが、cap_over 以上の点なら残してよい（HUD の読み違い対策）。"""
-        return cap_over is not None and float(S[i, j]) >= cap_over and used[slots[j][0]] < 5
+        """生存人数の上限を超えたが、cap_over 以上の点なら残してよい（元のテンプレートスコア参照）。"""
+        return cap_over is not None and _guard_cell(i, j) >= cap_over and used[slots[j][0]] < 5
 
     # 1 周目：点の高い順に確かめる
     for i, j in pairs:
@@ -1024,6 +1168,8 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
 
     # 段階 4b：高信頼 YOLO 候補救済（yolo_rescue_conf 指定時）
     if yolo_rescue_conf is not None:
+        use_rescue_cls = bool(icon_cls_enabled and icon_cls_mode_norm == "rescue_only")
+        S_rescue_src = S_fused_rescue if use_rescue_cls else S
         y_band = []
         for i in ok_rows:
             if i in decided:
@@ -1038,8 +1184,8 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                     continue
                 if f["color"] != "yellow" and f["color"] != team_color.get(t):
                     continue
-                if float(S[i, j]) >= float(yolo_rescue_thr):
-                    y_band.append((float(S[i, j]), i, j))
+                if float(S_rescue_src[i, j]) >= float(yolo_rescue_thr):
+                    y_band.append((float(S_rescue_src[i, j]), i, j))
         y_band.sort(key=lambda x: -x[0])
         for _sc, i, j in y_band:
             if i in decided:
@@ -1051,8 +1197,8 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
             x, y = f["px"]
             if _face_std(img, x, y, D) < float(yolo_rescue_std):
                 continue
-            sec = second_for(i, a, t, exclude=kept)
-            if strict and len(team_agents(f)) > 1 and float(S[i, j]) - sec < float(yolo_rescue_margin):
+            sec = second_for(i, a, t, exclude=kept, rescue=use_rescue_cls)
+            if strict and len(team_agents(f)) > 1 and float(S_rescue_src[i, j]) - sec < float(yolo_rescue_margin):
                 continue
             used[t] += 1
             out.append(det(i, j, t, a, sec, tier="yolo_rescue"))
@@ -1196,7 +1342,7 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
             ex, ey = float(e["x"]) * W, float(e["y"]) * H
             has_ag = any(math.hypot(yc["px"][0] - ex, yc["px"][1] - ey) <= ag_px for yc in yolo_cands_ref)
             has_ab = any(math.hypot(ab["px"][0] - ex, ab["px"][1] - ey) <= ab_px for ab in yolo_abilities)
-            if has_ab and not has_ag and float(e.get("score") or 0.0) < float(yolo_ability_max_score):
+            if has_ab and not has_ag and _guard_score(e) < float(yolo_ability_max_score):
                 lost_ab.append(e)
             else:
                 kept_ab.append(e)
@@ -1260,11 +1406,14 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
                 valid_tm = [tm_m for tm_m in team_masks.values() if tm_m is not None and tm_m.shape[:2] == (H, W)]
                 if valid_tm and not any(_on_floor(tm_m, fx, fy, W, H, tol=1) for tm_m in valid_tm):
                     continue
-            face_candidates = sorted(
-                [{"team": int(t), "agent": a, "score": round(float(S_raw[i, j]), 3)}
-                 for j, (t, a) in enumerate(slots)],
-                key=lambda item: -item["score"],
-            )
+            face_candidates = []
+            for j, (t, a) in enumerate(slots):
+                fc_entry = {"team": int(t), "agent": a, "score": round(float(S_unid[i, j]), 3)}
+                if icon_cls_enabled and cls_used[i]:
+                    fc_entry["tmpl_score"] = round(float(S_tmpl[i, j]), 3)
+                    fc_entry["cls_prob"] = round(float(cls_prob_match[i, j]), 3)
+                face_candidates.append(fc_entry)
+            face_candidates.sort(key=lambda item: -item["score"])
             best_ag, best_sc, sec_sc = best(i)
             inferred_team = (
                 color_team.get(f["color"])
@@ -1327,7 +1476,7 @@ def filter_neg(img: np.ndarray, found: list[dict], neg_icons: dict[str, np.ndarr
     for e in found:
         px = (int(round(float(e["x"]) * W)), int(round(float(e["y"]) * H)))
         best_neg = max(_face_score(img, px, tpl, D, inner=face_inner, gray_w=gray_w) for tpl in neg_icons.values())
-        if best_neg >= float(e.get("score") or 0.0) + neg_diff:
+        if best_neg >= _guard_score(e) + neg_diff:
             lost.append(e)
         else:
             kept.append(e)
@@ -1358,7 +1507,7 @@ def filter_static(
     in_window = elapsed is not None and float(elapsed) <= float(spawn_window)
     kept, lost = [], []
     for e in found:
-        score = float(e.get("score") or 0.0)
+        score = _guard_score(e)
         if not (score < static_max_score or e.get("source") in ("face", "prior")):
             kept.append(e)
             continue
