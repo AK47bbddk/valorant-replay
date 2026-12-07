@@ -40,10 +40,10 @@ def _fake_yolo_session_multi(
     )
 
 
-def test_default_yaml_stage2b_wiring_and_yolo_disabled():
+def test_default_yaml_stage2b_wiring_and_yolo_enabled():
     cfg = yaml.safe_load((ROOT / "config" / "default.yaml").read_text("utf-8"))
     am = TT._agent_match_params(cfg)
-    assert am["yolo_enabled"] is False
+    assert am["yolo_enabled"] is True  # 2026-12-07 test_sealed判定合格で有効化
     expected = {
         "yolo_ability_conf": 0.50,
         "yolo_ability_dist": 0.85,

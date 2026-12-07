@@ -80,10 +80,10 @@ def _fake_yolo_session(img_shape: tuple[int, int], boxes_px: list[tuple[float, f
     )
 
 
-def test_default_yaml_yolo_disabled():
+def test_default_yaml_yolo_enabled():
     cfg = yaml.safe_load((ROOT / "config" / "default.yaml").read_text("utf-8"))
     am = TT._agent_match_params(cfg)
-    assert am["yolo_enabled"] is False
+    assert am["yolo_enabled"] is True  # 2026-12-07 test_sealed判定合格で有効化
     assert am["yolo_mode"] == "yolo_only"
     assert am["yolo_conf"] == 0.25
     assert am["yolo_iou"] == 0.45
