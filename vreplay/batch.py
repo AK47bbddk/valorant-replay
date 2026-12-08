@@ -424,6 +424,10 @@ def _run_parallel(cfg: dict, conn, by_match: dict, root: Path, workers: int, for
                     conn.commit()
                 except Exception as e:
                     traceback.print_exc()
+                    try:
+                        conn.rollback()           # 途中まで書いた分を、失敗の記録と一緒にコミットしない
+                    except Exception:
+                        pass
                     on_failure(m, md, e)
                     continue
                 done += 1

@@ -49,7 +49,7 @@ python -m pytest -x -q
 - [x] `_face_score` の作り置きありなしで値が同じ。既存テストの全ケース（`match` 108 回）で、旧 `_face_score`/`_circle_mask` に戻したときと結果が完全一致
 - [x] 全テスト passed（ネットワークなし）
 - [ ] Colab 実データで確認（push 後）：`tools/agents_eval.py` の評価ダンプで P/R・wrong_id・ghost が main と完全一致、1 マップあたりの時間
-- [ ] 実装と別モデルのレビューで「マージしてよい」判定
+- [x] 実装と別モデルのレビューで「マージしてよい」判定（Round 2）
 
 ## 質問・ブロッカー / 相談票
 相談先の希望: 青木
@@ -70,5 +70,10 @@ python -m pytest -x -q
   - 任意で対応：PO トークンのサーバーの起動を Lock で 1 本ずつ（6）／ジョブ 0 件なら設定を変えずに戻る（8）／_SCAN_SLOT を finally で元に戻す（9）／
     失敗の連続は終わった順に数える旨と、試合ページを最初にまとめて読む旨を docstring に（4・5）／
     テスト追加：取得の窓（取得 1 本・先回り 0・同時 2・6 マップ）、report.json による skip、取り込み失敗、PO トークン失敗、VOD 無し・試合ページ失敗（7）。
+- Round 2（同）：マージしてよい（必須なし）。任意のうち、取り込み失敗時に rollback してから failed を記録する点を反映。
+  残した任意：解析に入らずに終わったマップの先回り動画が work_dir に残りうる（最大 ahead 本・次回同名で再利用）／試合ページを最初にまとめて読む（--limit で区切る前提）／OCR プールの数は戻さない（batch はプロセスの最後）。
 
 ## 完了レポート
+- 変えたファイル：vreplay/batch.py・vreplay/agents.py・vreplay/__main__.py・tools/tier1.py・config/default.yaml（batch 節の追加のみ）・README.md・PROMPT.md・tests/test_batch_parallel.py（新規）
+- テスト：全テスト passed（724 passed・4 skipped）。既存テストの match 108 回で旧 _face_score/_circle_mask と完全一致。顔照合は同じ入力で 26% 短縮。
+- 確認してほしい点：push して Colab で実データの一致（agents_eval のダンプ）と 1 マップあたりの時間を測ること、並列数の既定値、--cv2-threads の値。
