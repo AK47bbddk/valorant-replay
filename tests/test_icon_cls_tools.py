@@ -33,6 +33,20 @@ def _dummy_assets(root: Path, n_icons: int = 3) -> tuple[Path, Path]:
     return icons, bgs
 
 
+class _DummyBackend:
+    """Deterministic numpy-only backend for offline eval_icon_cls tests without torch."""
+
+    def __init__(self, num_classes: int = TR.NUM_CLASSES) -> None:
+        self.num_classes = num_classes
+
+    def logits(self, x_uint8: np.ndarray) -> np.ndarray:
+        n = len(x_uint8)
+        out = np.zeros((n, self.num_classes), dtype=np.float32)
+        for i in range(n):
+            out[i, i % self.num_classes] = 2.0
+        return out
+
+
 def test_norm_name_matches_vreplay_agents_norm() -> None:
     from vreplay import agents as AG
 
@@ -42,7 +56,7 @@ def test_norm_name_matches_vreplay_agents_norm() -> None:
 
 
 def test_model_contract_and_size() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     model = TR.build_model()
     assert TR.count_params(model) < 1_000_000
@@ -51,7 +65,7 @@ def test_model_contract_and_size() -> None:
 
 
 def test_random_erase_only_erases_and_never_flips() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     gen = torch.Generator().manual_seed(0)
     x = torch.rand(64, 3, 32, 32, generator=gen)
@@ -119,6 +133,7 @@ def test_temperature_fit_softens_overconfident_logits() -> None:
 
 
 def test_smoke_test_runs_end_to_end(capsys) -> None:
+    pytest.importorskip("torch")
     assert TR.main(["--smoke-test", "--seed", "42"]) == 0
     assert "SMOKE TEST PASSED" in capsys.readouterr().out
 
@@ -142,8 +157,25 @@ def test_masked_probs_ece_pairs_and_auc() -> None:
     assert EV.auc_pos_vs_neg(np.array([0.5]), np.array([0.5])) == 0.5
 
 
+def test_eval_synthetic_and_negatives_pipeline_offline(tmp_path: Path) -> None:
+    icons, bgs = _dummy_assets(tmp_path, n_icons=3)
+    ds = tmp_path / "hold"
+    GEN.generate_dataset(icons, bgs, ds, per_class=12, seed=5, ring_colors=GEN.parse_ring_colors(GEN.DEFAULT_RING_COLORS))
+    classes = sorted(TR.norm_name(p.stem) for p in icons.glob("*.png"))
+    meta = {"classes": classes + [f"pad{i}" for i in range(TR.NUM_CLASSES - len(classes))], "temperature": 1.5}
+    backend = _DummyBackend()
+    res = EV.eval_synthetic(backend, meta, ds)
+    assert res["n"] == 36 and 0.0 <= res["macro_acc"] <= 1.0
+    assert "ring_yellow" in res["strata"] or "ring_green" in res["strata"]
+    assert len(res["confusion"]["matrix"]) == TR.NUM_CLASSES
+
+    neg = EV.background_negatives(bgs, 8, seed=1)
+    out = EV.eval_negatives(backend, meta, neg, np.random.default_rng(0).normal(size=(10, 30)))
+    assert out["n"] == 8 and "p50" in out["max_prob_metaT"] and out["auc_max_prob_pos_vs_neg"] is not None
+
+
 def test_eval_synthetic_pipeline_with_torch_backend(tmp_path: Path) -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     icons, bgs = _dummy_assets(tmp_path, n_icons=3)
     ds = tmp_path / "hold"
@@ -284,21 +316,16 @@ def _ten_player_gt_frame(
 
 
 def test_eval_subset_player_idx_disambiguates_duplicate_coords(tmp_path: Path) -> None:
-    import torch
-
     root = tmp_path / "haven"
     root.mkdir()
     Image.new("RGB", (200, 200), (40, 50, 60)).save(root / "r01_t00.png")
     gt_path = tmp_path / "gt.json"
     gt_path.write_text(json.dumps({"frames": [_ten_player_gt_frame("haven_r01_t00", "haven", duplicate_first_two=True)]}), encoding="utf-8")
 
-    model = TR.build_model(num_classes=TR.NUM_CLASSES)
-    ckpt = tmp_path / "icon_cls.pt"
-    torch.save(model.state_dict(), ckpt)
     classes = sorted(["jett", "kayo", "sova", "omen", "sage", "fade", "neon", "yoru", "astra", "viper"]
                      + [f"pad{i}" for i in range(TR.NUM_CLASSES - 10)])
     meta = {"classes": classes, "temperature": 1.0}
-    backend = EV.TorchBackend(ckpt)
+    backend = _DummyBackend()
 
     crops = EV.load_real_crops(gt_path, {"haven": root})
     assert len(crops) == 10
