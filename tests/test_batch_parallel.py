@@ -155,3 +155,81 @@ def test_circle_mask_is_cached_and_read_only():
     r = cv2.matchTemplate(np.zeros((30, 30, 3), np.uint8), np.zeros((18, 18, 3), np.uint8),
                           cv2.TM_CCOEFF_NORMED, mask=m1)   # OpenCV に渡せる
     assert r.shape == (13, 13)
+
+
+def test_parallel_prefetch_window_and_scan_slot_restored(tmp_path, monkeypatch):
+    """取得 1 本・先回り 0・同時 2 で 6 マップ：取得の窓の途中を通っても最後まで終わる。_SCAN_SLOT は元に戻す。"""
+    cfg, work, state = _setup(tmp_path, monkeypatch, n_matches=3, maps_per_match=2)
+    cfg["video"]["download_workers"] = 1
+    cfg["pipeline"]["prefetch_maps"] = 0
+    before = pipeline._SCAN_SLOT
+    st = batch.run(cfg, log=lambda *a: None, map_workers=2)
+    assert st["batch"]["done"] == 6
+    assert pipeline._SCAN_SLOT is before
+    assert not list(work.glob("*.mp4"))
+
+
+def test_parallel_skips_existing_report_json(tmp_path, monkeypatch):
+    cfg, _, state = _setup(tmp_path, monkeypatch)
+    batch.run(cfg, log=lambda *a: None, map_workers=2)
+    conn = db.connect(db.warehouse_path(cfg))
+    conn.execute("UPDATE maps SET status='meta'")        # DB だけ戻す（report.json は残っている）
+    conn.commit()
+    conn.close()
+    state["calls"] = 0
+    st = batch.run(cfg, log=lambda *a: None, map_workers=2)
+    assert state["calls"] == 0
+    assert st["batch"]["skipped"] == 4 and st["batch"]["done"] == 0
+    assert st["maps_done"] == 4
+
+
+def test_parallel_ingest_failure_marks_failed_and_continues(tmp_path, monkeypatch):
+    cfg, _, _ = _setup(tmp_path, monkeypatch)
+    real = db.ingest_report
+
+    def flaky(conn, rep, status=None):
+        if rep.get("match_id") == "1" and rep.get("order") == 1:
+            raise RuntimeError("取り込みに失敗")
+        return real(conn, rep, status)
+    monkeypatch.setattr(db, "ingest_report", flaky)
+    st = batch.run(cfg, log=lambda *a: None, map_workers=2)     # 全体は止まらない
+    assert st["batch"]["failed"] == 1 and st["batch"]["done"] == 3
+    conn = db.connect(db.warehouse_path(cfg))
+    row = conn.execute("SELECT status FROM maps WHERE match_id='1' AND map_order=1").fetchone()
+    assert row["status"] == "failed"
+
+
+def test_parallel_pot_server_failure_does_not_stop_batch(tmp_path, monkeypatch):
+    cfg, work, _ = _setup(tmp_path, monkeypatch)
+    calls = {"n": 0}
+
+    def boom(log=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("PO トークンのサーバーが起動しない")
+        return ""
+    monkeypatch.setattr(batch, "ensure_pot_server", boom)
+    st = batch.run(cfg, log=lambda *a: None, map_workers=2)
+    assert st["batch"]["failed"] == 1 and st["batch"]["done"] == 3
+    time.sleep(0.2)                                       # 取得の裏スレッドが書き終わるのを待つ
+    batch.run(cfg, log=lambda *a: None, map_workers=2)    # 次の実行で拾い直す
+    assert db.stats(db.connect(db.warehouse_path(cfg)))["maps_done"] == 4
+
+
+def test_parallel_no_vod_and_bad_match_page(tmp_path, monkeypatch):
+    cfg, _, _ = _setup(tmp_path, monkeypatch, n_matches=3, maps_per_match=1)
+    conn = db.connect(db.warehouse_path(cfg))
+    conn.commit()
+    conn.close()
+    real_parse = vlr.parse_match
+
+    def parse(url):
+        if "/3/" in url:
+            raise RuntimeError("404")
+        m = real_parse(url)
+        if m.id == "2":
+            m.maps[0].vod_t = None                         # 試合ページでは VOD の秒が取れなかった
+        return m
+    monkeypatch.setattr(vlr, "parse_match", parse)
+    st = batch.run(cfg, log=lambda *a: None, map_workers=2)
+    assert st["batch"]["done"] == 1 and st["batch"]["failed"] == 2

@@ -47,7 +47,7 @@ python -m pytest -x -q
 - [x] 既定（`batch.map_workers: 1`）では今までと同じコードを通る
 - [x] 並列でも report.json の中身が 1 マップずつのときと同じ（作成時刻を除く）・失敗は failed になり次回拾い直す・動画は消える
 - [x] `_face_score` の作り置きありなしで値が同じ。既存テストの全ケース（`match` 108 回）で、旧 `_face_score`/`_circle_mask` に戻したときと結果が完全一致
-- [x] 全テスト 719 passed（ネットワークなし）
+- [x] 全テスト passed（ネットワークなし）
 - [ ] Colab 実データで確認（push 後）：`tools/agents_eval.py` の評価ダンプで P/R・wrong_id・ghost が main と完全一致、1 マップあたりの時間
 - [ ] 実装と別モデルのレビューで「マージしてよい」判定
 
@@ -62,5 +62,13 @@ python -m pytest -x -q
 3. `--cv2-threads` は実測で決めたい（2・4・未指定を比べる）。測ってよいか。
 
 ## レビュー結果・修正履歴
+- Round 1（別モデル：Sonnet、diff と指示書だけ）：直してからマージ。
+  - 必須1 並列版の DB 取り込み（ingest_report）が try の外 → 失敗で全体が止まる：try に入れ、失敗は failed＋mark_failed にして次へ。
+  - 必須2 work() の ensure_pot_server・base_report が try の外 → 全体が止まる・動画が残る：work() 全体を try で包んで必ず (rep, err) を返す。取得が終わっていれば動画も消す。
+  - 必須3 Ctrl-C などで with の shutdown(wait=True) が全マップを待つ：finally で shutdown(wait=False, cancel_futures=True)。
+    まだ始まっていないマップは取り消す（解析中の最大 N マップは終わるまで続く）。
+  - 任意で対応：PO トークンのサーバーの起動を Lock で 1 本ずつ（6）／ジョブ 0 件なら設定を変えずに戻る（8）／_SCAN_SLOT を finally で元に戻す（9）／
+    失敗の連続は終わった順に数える旨と、試合ページを最初にまとめて読む旨を docstring に（4・5）／
+    テスト追加：取得の窓（取得 1 本・先回り 0・同時 2・6 マップ）、report.json による skip、取り込み失敗、PO トークン失敗、VOD 無し・試合ページ失敗（7）。
 
 ## 完了レポート

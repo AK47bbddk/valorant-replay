@@ -271,15 +271,16 @@ def _run_parallel(cfg: dict, conn, by_match: dict, root: Path, workers: int, for
     """batch の並列版：試合をまたいで最大 workers マップを同時に解析する。
 
     - 試合ページの読み込み・スキップの判定・DB への書き込み・通知はメインスレッドだけで行う（SQLite は 1 本で触る）。
+      試合ページは最初にまとめて読む（--limit で区切る前提。数十試合なら数十秒）。
     - 動画の取得は download_workers 本で、解析中＋（max(取得本数, workers) + pipeline.prefetch_maps）マップ先まで。
     - 各マップの解析（analyze_video）と report.json の書き出し・動画の削除は、1 マップずつのときと同じ。
+      1 マップの失敗（DB への取り込みの失敗も含む）は failed にして次へ進み、全体は止めない。
     - HUD スキャンの同時本数（pipeline.scan_slots）と OCR の数（pipeline.ocr_pool）は日別の run と同じ決め方。
+    - 失敗の連続（通知用）は、終わった順に数える（試合の順ではない）。
     """
     from . import extract as _X
     from . import pipeline as _P
     pcfg = cfg.get("pipeline") or {}
-    _P._SCAN_SLOT = threading.BoundedSemaphore(max(1, int(pcfg.get("scan_slots") or 1)))
-    _X.set_ocr_pool(int(pcfg.get("ocr_pool") or workers + 1))
 
     done = failed = skipped = 0
     st = {"last_fail_map": None, "same_map_failures": 0, "low_res_streak": 0}
@@ -335,11 +336,16 @@ def _run_parallel(cfg: dict, conn, by_match: dict, root: Path, workers: int, for
     log(f"  {len(jobs)} マップを同時に {workers} マップずつ解析します"
         f"（HUD スキャンは {int(pcfg.get('scan_slots') or 1)} 本まで）")
 
+    prev_slot = _P._SCAN_SLOT
+    _P._SCAN_SLOT = threading.BoundedSemaphore(max(1, int(pcfg.get("scan_slots") or 1)))
+    _X.set_ocr_pool(int(pcfg.get("ocr_pool") or workers + 1))
+
     # 2) 動画の取得は裏で先回り（ディスクを埋めないよう、解析中＋数マップ先までに限る）
     dl_workers = max(1, int(cfg["video"].get("download_workers") or 3))
     ahead = max(dl_workers, workers) + int(pcfg.get("prefetch_maps") or 0)
     dl = ThreadPoolExecutor(max_workers=dl_workers)
     dl_lock = threading.Lock()
+    pot_lock = threading.Lock()       # PO トークンのサーバーの起動し直しを同時にしない
 
     def ensure_downloads(upto: int):
         with dl_lock:
@@ -347,19 +353,19 @@ def _run_parallel(cfg: dict, conn, by_match: dict, root: Path, workers: int, for
                 if "fut" not in j:
                     j["fut"] = dl.submit(download, cfg, j["m"], j["md"], log)
 
-    ensure_downloads(ahead)
-
     # 3) 解析（各マップは 1 マップずつのときと同じ処理。ログには [チーム-チーム マップ] を付ける）
     def work(i: int):
         j = jobs[i]
-        ensure_downloads(i + 1 + ahead)
         m, md = j["m"], j["md"]
-        short = f"{m.team1[:10]}-{m.team2[:10]} {md.name}"
-        mlog = (lambda msg, _s=short: log(f"[{_s}] {str(msg).lstrip()}"))
-        ensure_pot_server(mlog)
-        rep = base_report(m, md, cfg)
+        rep = None
         path = None
         try:
+            ensure_downloads(i + 1 + ahead)
+            short = f"{m.team1[:10]}-{m.team2[:10]} {md.name}"
+            mlog = (lambda msg, _s=short: log(f"[{_s}] {str(msg).lstrip()}"))
+            with pot_lock:
+                ensure_pot_server(mlog)
+            rep = base_report(m, md, cfg)
             path = j["fut"].result()
             analyze_video(cfg, m, md, rep, j["map_dir"], path, mlog)
             rep["timings"] = perf.for_tag(j["tag"])
@@ -370,47 +376,68 @@ def _run_parallel(cfg: dict, conn, by_match: dict, root: Path, workers: int, for
             return rep, None
         except Exception as e:
             traceback.print_exc()
-            rep["analysis_note"] = f"動画解析に失敗：{e}"
+            if rep is not None:
+                rep["analysis_note"] = f"動画解析に失敗：{e}"
             return rep, e
         finally:
-            # 分割取得なら各部分の動画も消す（失敗したマップも消す）
+            # 分割取得なら各部分の動画も消す（失敗したマップも消す）。取得の途中で失敗したら、終わっていれば消す
+            if path is None:
+                fut = j.get("fut")
+                if fut is not None and fut.done() and not fut.cancelled() and fut.exception() is None:
+                    path = fut.result()
             if path is not None and not cfg["video"].get("keep_video") and path.parent == _work_root(cfg):
-                remove_video(path)
+                try:
+                    remove_video(path)
+                except Exception:
+                    traceback.print_exc()
+
+    def on_failure(m, md, err):
+        nonlocal failed
+        failed += 1
+        db.mark_failed(conn, m.id, md.order, str(err))
+        conn.commit()
+        log(f"  {m.title} {md.order}. {md.name}: 失敗 {err}")
+        st["same_map_failures"] = st["same_map_failures"] + 1 if md.name == st["last_fail_map"] else 1
+        st["last_fail_map"] = md.name
+        if st["same_map_failures"] >= 3:
+            alert(f"same-map:{md.name}", "vreplay batch で同じマップの失敗が続いています",
+                  f"{md.name} の解析が {st['same_map_failures']} 回続けて失敗しました"
+                  f"（成功 {done}／失敗 {failed}）。cookies や PO トークンのサーバーを確認してください。")
+        st["low_res_streak"] = st["low_res_streak"] + 1 if isinstance(err, LowResolution) else 0
+        if st["low_res_streak"] >= 3:
+            alert("low-resolution", "vreplay batch で低画質の失敗が続いています",
+                  f"{md.name} で {st['low_res_streak']} マップ続けて低解像度の動画しか取れませんでした。"
+                  "cookies を更新するか、PO トークンのサーバーを起動し直してください。")
 
     t_an = time.time()
+    ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="マップ")
     try:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="マップ") as ex:
-            futs = {ex.submit(work, i): i for i in range(len(jobs))}
-            for f in as_completed(futs):
-                j = jobs[futs[f]]
-                m, md = j["m"], j["md"]
-                rep, err = f.result()
-                if err is None:
+        ensure_downloads(ahead)
+        futs = {ex.submit(work, i): i for i in range(len(jobs))}
+        for f in as_completed(futs):
+            j = jobs[futs[f]]
+            m, md = j["m"], j["md"]
+            rep, err = f.result()
+            if err is None:
+                try:
                     db.ingest_report(conn, rep)
                     conn.commit()
-                    done += 1
-                    reset_streaks()
-                    day_key = rep.get("date") or j["day"] or "unknown"
-                    reports_by_day.setdefault(day_key, []).append(rep)
-                    log(f"  {m.title} {md.order}. {md.name}: 完了（全体 {done}／失敗 {failed}／スキップ {skipped}）")
+                except Exception as e:
+                    traceback.print_exc()
+                    on_failure(m, md, e)
                     continue
-                failed += 1
-                db.mark_failed(conn, m.id, md.order, str(err))
-                conn.commit()
-                log(f"  {m.title} {md.order}. {md.name}: 失敗 {err}")
-                st["same_map_failures"] = st["same_map_failures"] + 1 if md.name == st["last_fail_map"] else 1
-                st["last_fail_map"] = md.name
-                if st["same_map_failures"] >= 3:
-                    alert(f"same-map:{md.name}", "vreplay batch で同じマップの失敗が続いています",
-                          f"{md.name} の解析が {st['same_map_failures']} 回続けて失敗しました"
-                          f"（成功 {done}／失敗 {failed}）。cookies や PO トークンのサーバーを確認してください。")
-                st["low_res_streak"] = st["low_res_streak"] + 1 if isinstance(err, LowResolution) else 0
-                if st["low_res_streak"] >= 3:
-                    alert("low-resolution", "vreplay batch で低画質の失敗が続いています",
-                          f"{md.name} で {st['low_res_streak']} マップ続けて低解像度の動画しか取れませんでした。"
-                          "cookies を更新するか、PO トークンのサーバーを起動し直してください。")
+                done += 1
+                reset_streaks()
+                day_key = rep.get("date") or j["day"] or "unknown"
+                reports_by_day.setdefault(day_key, []).append(rep)
+                log(f"  {m.title} {md.order}. {md.name}: 完了（全体 {done}／失敗 {failed}／スキップ {skipped}）")
+            else:
+                on_failure(m, md, err)
     finally:
+        # 止められたとき（Ctrl-C など）は、まだ始まっていないマップを取り消す（終わるのを何時間も待たない）
+        ex.shutdown(wait=False, cancel_futures=True)
         dl.shutdown(wait=False, cancel_futures=True)
+        _P._SCAN_SLOT = prev_slot
     wall = time.time() - t_an
     log(f"解析：{len(jobs)} マップを {wall / 60:.1f} 分（1 マップあたり {wall / 60 / len(jobs):.1f} 分・同時に {workers} マップ）")
     return done, failed, skipped
