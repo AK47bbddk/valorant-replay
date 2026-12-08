@@ -15,6 +15,7 @@ import math
 import re
 import time
 import warnings
+from functools import lru_cache
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -84,10 +85,14 @@ def load_icons(cfg: dict, names: list[str], log=None) -> dict[str, np.ndarray]:
     return out
 
 
+@lru_cache(maxsize=256)
 def _circle_mask(size: int, r: float) -> np.ndarray:
+    """円形マスク（大きさと半径だけで決まるので作り置きする。呼び出し側は読むだけ。書き換え不可にしてある）。"""
     yy, xx = np.mgrid[:size, :size]
     c = (size - 1) / 2
-    return (((xx - c) ** 2 + (yy - c) ** 2) <= (r * size) ** 2).astype(np.uint8) * 255
+    m = (((xx - c) ** 2 + (yy - c) ** 2) <= (r * size) ** 2).astype(np.uint8) * 255
+    m.flags.writeable = False
+    return m
 
 
 def _rim_color(img: np.ndarray, x: int, y: int, D: float) -> tuple[float, float]:
@@ -436,10 +441,12 @@ def _merge_candidates(
 
 
 def _face_score(img: np.ndarray, px: tuple[int, int], tpl: np.ndarray, D: float, inner: float = 0.42,
-                gray_w: float = 0.0) -> float:
+                gray_w: float = 0.0, tcache: dict | None = None) -> float:
     """(px) の近く（±0.25D）で、顔のテンプレートとの似ている度合い（CCOEFF、円の内側だけ）。
     inner は照合に使う円形マスクの半径（D に対する比）。0.42 で今までと同じ。
-    gray_w > 0 なら、グレースケール同士の CCOEFF をその重みで混ぜる（gray_w·灰 + (1−gray_w)·BGR。0 で今までと同じ）。"""
+    gray_w > 0 なら、グレースケール同士の CCOEFF をその重みで混ぜる（gray_w·灰 + (1−gray_w)·BGR。0 で今までと同じ）。
+    tcache を渡すと、同じ tpl を大きさ d に縮めたもの（とその灰色版）を使い回す（値は渡さないときと同じ。
+    1 つの dict は 1 つの tpl 専用に使うこと）。"""
     x, y = px
     best = -1.0
     for s in (0.9, 1.0, 1.1):
@@ -448,12 +455,23 @@ def _face_score(img: np.ndarray, px: tuple[int, int], tpl: np.ndarray, D: float,
         win = img[max(0, y - rad):y + rad + 1, max(0, x - rad):x + rad + 1]
         if win.shape[0] <= d or win.shape[1] <= d:
             continue
-        T = cv2.resize(tpl, (d, d), interpolation=cv2.INTER_AREA)
+        if tcache is None:
+            T = cv2.resize(tpl, (d, d), interpolation=cv2.INTER_AREA)
+        else:
+            T = tcache.get(d)
+            if T is None:
+                T = tcache[d] = cv2.resize(tpl, (d, d), interpolation=cv2.INTER_AREA)
         mk = _circle_mask(d, inner)
         r = cv2.matchTemplate(win, T, cv2.TM_CCOEFF_NORMED, mask=mk)
         r = np.nan_to_num(r, nan=-1.0, posinf=-1.0, neginf=-1.0)
         if gray_w:
-            rg = cv2.matchTemplate(cv2.cvtColor(win, cv2.COLOR_BGR2GRAY), cv2.cvtColor(T, cv2.COLOR_BGR2GRAY),
+            if tcache is None:
+                Tg = cv2.cvtColor(T, cv2.COLOR_BGR2GRAY)
+            else:
+                Tg = tcache.get(("g", d))
+                if Tg is None:
+                    Tg = tcache[("g", d)] = cv2.cvtColor(T, cv2.COLOR_BGR2GRAY)
+            rg = cv2.matchTemplate(cv2.cvtColor(win, cv2.COLOR_BGR2GRAY), Tg,
                                    cv2.TM_CCOEFF_NORMED, mask=mk)
             rg = np.nan_to_num(rg, nan=-1.0, posinf=-1.0, neginf=-1.0)
             r = gray_w * rg + (1.0 - gray_w) * r
@@ -716,8 +734,11 @@ def match(img: np.ndarray, icons: dict[str, np.ndarray], teams: dict[int, list[s
         mc = float(np.mean(list(cs.values())))
         off = {a: float(self_norm) * (mc - cs[a]) for a in ags}
 
+    tcaches: dict[str, dict] = {}     # エージェントごとの縮小テンプレートの作り置き（この照合の中だけ）
+
     def fscore(px, a) -> float:
-        return _face_score(img, px, icons[a], D, inner=face_inner, gray_w=gray_w) + off[a]
+        return _face_score(img, px, icons[a], D, inner=face_inner, gray_w=gray_w,
+                           tcache=tcaches.setdefault(a, {})) + off[a]
 
     if cands:
         face = np.array([[fscore(f["px"], a) for a in ags] for f in cands])

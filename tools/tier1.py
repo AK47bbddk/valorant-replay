@@ -393,6 +393,10 @@ def cmd_run(a) -> int:
             cmd += ["--config", a.config]
         if a.limit:
             cmd += ["--limit", str(a.limit)]
+        if a.map_workers:
+            cmd += ["--map-workers", str(a.map_workers)]
+        if a.cv2_threads:
+            cmd += ["--cv2-threads", str(a.cv2_threads)]
         if a.dry_run:
             cmd += ["--dry-run", "--no-notify"]
         print(f"● {ev['event']}（残り {sum(r['remaining_maps'] for r in rows)} マップ）: {' '.join(cmd)}")
@@ -447,6 +451,8 @@ def main(argv=None):
     sub.choices["seed"].add_argument("--refresh", action="store_true", help="登録済みの試合も試合ページを読み直す")
     sub.choices["run"].add_argument("--log-dir", default=str(ROOT / "_review" / "tier1_logs"))
     sub.choices["run"].add_argument("--keep-going", action="store_true", help="ある大会で失敗しても次の大会へ進む")
+    sub.choices["run"].add_argument("--map-workers", type=int, help="batch に渡す：同時に解析するマップ数（未指定なら 1 マップずつ）")
+    sub.choices["run"].add_argument("--cv2-threads", type=int, help="batch に渡す：OpenCV のスレッド数（未指定なら変えない）")
     a = ap.parse_args(argv)
     if a.cmd == "list":
         cmd_list(a)

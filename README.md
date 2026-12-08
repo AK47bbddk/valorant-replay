@@ -245,6 +245,7 @@ vreplay playbook
 - `playbook` は `output.dir/playbook/index.html` に出ます。`--min-maps 3` で少ないサンプルのチーム・構成を省けます。チーム別ページにはサイト集計に加えて、初期配置・ローテーション・リテイク・デフォルト・中盤・最終セット・ポストプラント・1ピックの型を出します。
 - 動画解析の出力は従来どおり日付フォルダに `report.json` と画像が残ります。`batch` は最後に日付ごとの HTML も作ります。
 - `batch --ids-file ids.txt` で、ファイルに書いた試合 ID（1 行 1 つ）だけを回します。`--dry-run` は対象のマップを並べるだけで、試合ページ・動画は読まず DB も変えません。
+- `batch --map-workers 3` で、1 つのプロセスの中で試合をまたいで 3 マップずつ同時に解析します（既定は `batch.map_workers: 1`＝今までどおり 1 マップずつ）。各マップの解析の中身は同じで、DB への書き込みはメインのスレッドだけが行います。HUD スキャンの本数・OCR の数・動画の先回りは `pipeline.scan_slots`・`ocr_pool`・`prefetch_maps` で決まります。`--cv2-threads N` で OpenCV のスレッド数を絞れます（既定は変えない）。Colab ではハイメモリ（8 コア・51GB）で使ってください。`tools/tier1.py run --map-workers 3` でも渡せます。
 
 #### 2026 VCT Tier 1 をまとめて回す（`tools/tier1.py`）
 
