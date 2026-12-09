@@ -277,6 +277,13 @@ pipeline:
   ocr_pool: 0           # メインのプロセスで同時に動かす OCR の数（0 = map_workers + 1）。結果は 1 つのときと同じ
   prefetch_maps: 2      # 解析中のマップに加えて、何マップ先まで動画を先に取っておくか（ディスクを埋めないように）
 
+batch:
+  # vreplay batch（Tier1 の大量解析）で同時に解析するマップ数。1 なら今までどおり 1 マップずつ。
+  # 2 以上なら試合をまたいで並べ、HUD スキャンの本数・OCR の数・動画の先回りは pipeline の値で決める（解析の中身は同じ）。
+  # コマンドの --map-workers で上書きできる（tools/tier1.py run --map-workers 3 など）
+  map_workers: 1
+  cv2_threads: null     # OpenCV のスレッド数（null なら変えない。並列にしたとき CPU の取り合いを減らす用。--cv2-threads で上書き）
+
 kb:
   # 知識ベース（マップのメタ・手と相性・構成メモ）。同梱の config/kb/ に、ここで指定した YAML を重ねる
   dir: ""              # 追加の YAML の置き場所（既定でも <output.dir>/kb があれば使う。Drive で編集できる）

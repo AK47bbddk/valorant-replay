@@ -127,6 +127,8 @@ def main():
     bt.add_argument("--ids-file", help="この試合 ID だけ（1 行 1 ID のテキスト。tools/tier1.py seed が作る）")
     bt.add_argument("--dry-run", action="store_true", help="対象のマップを並べるだけ（試合ページ・動画は読まない）")
     bt.add_argument("--no-notify", action="store_true", help="終わったとき・失敗したときに通知しない")
+    bt.add_argument("--map-workers", type=int, help="同時に解析するマップ数（既定は config の batch.map_workers。1 で今までどおり）")
+    bt.add_argument("--cv2-threads", type=int, help="OpenCV のスレッド数（既定は config の batch.cv2_threads。未指定なら変えない）")
     bt.add_argument("--config")
 
     pb = sub.add_parser("playbook", help="DB からチーム別・構成別の HTML を作る")
@@ -252,7 +254,8 @@ def main():
                                     out_root=Path(a.out) if a.out else None,
                                     redo_before=a.redo_before, maps=a.maps,
                                     notify_enabled=not a.no_notify,
-                                    match_ids=_read_ids(a.ids_file), dry_run=a.dry_run))
+                                    match_ids=_read_ids(a.ids_file), dry_run=a.dry_run,
+                                    map_workers=a.map_workers, cv2_threads=a.cv2_threads))
     elif a.cmd == "playbook":
         def _playbook():
             from . import db, deck
